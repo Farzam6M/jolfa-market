@@ -70,11 +70,23 @@ async function makeApprovedProduct(sellerAuth, adminAuth, categoryId, overrides 
 }
 
 /** Drives one order all the way to DELIVERED (creating exactly one OrderItemSettlement). */
+/** Funds the order owner's wallet and pays the order (fulfilment requires a successful payment). */
+async function payByWallet(customerAuth, orderId) {
+  const order = await prisma.order.findUnique({ where: { id: orderId } });
+  await prisma.wallet.upsert({
+    where: { userId: order.userId },
+    update: { balance: { increment: order.total } },
+    create: { userId: order.userId, balance: order.total },
+  });
+  const res = await api.post(`${PREFIX}/payments`).set('Authorization', customerAuth).send({ orderId, method: 'WALLET' });
+  expect(res.status).toBe(201);
+}
+
 async function checkoutToDelivered(customerAuth, adminAuth, storeProduct, qty) {
   await api.post(`${PREFIX}/cart/items`).set('Authorization', customerAuth).send({ productId: storeProduct.id, qty });
   const order = await api.post(`${PREFIX}/orders/checkout`).set('Authorization', customerAuth).send({});
   const id = order.body.data.id;
-  await api.patch(`${PREFIX}/orders/${id}/status`).set('Authorization', adminAuth).send({ status: 'CONFIRMED' });
+  await payByWallet(customerAuth, id);
   await api.patch(`${PREFIX}/orders/${id}/status`).set('Authorization', adminAuth).send({ status: 'PREPARING' });
   await api.patch(`${PREFIX}/orders/${id}/status`).set('Authorization', adminAuth).send({ status: 'SENT' });
   await api.patch(`${PREFIX}/orders/${id}/status`).set('Authorization', adminAuth).send({ status: 'DELIVERED' });

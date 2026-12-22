@@ -114,6 +114,18 @@ afterAll(async () => {
   await prisma.$disconnect();
 });
 
+/** Funds the order owner's wallet and pays the order (fulfilment requires a successful payment). */
+async function payByWallet(customerAuth, orderId) {
+  const order = await prisma.order.findUnique({ where: { id: orderId } });
+  await prisma.wallet.upsert({
+    where: { userId: order.userId },
+    update: { balance: { increment: order.total } },
+    create: { userId: order.userId, balance: order.total },
+  });
+  const res = await api.post(`${PREFIX}/payments`).set('Authorization', customerAuth).send({ orderId, method: 'WALLET' });
+  expect(res.status).toBe(201);
+}
+
 describe('Cart', () => {
   let customer;
   let seller;
@@ -299,8 +311,7 @@ describe('Checkout, order status machine, and visibility', () => {
     const skip = await api.patch(`${PREFIX}/orders/${id}/status`).set('Authorization', admin.auth).send({ status: 'DELIVERED' });
     expect(skip.status).toBe(409);
 
-    const confirm = await api.patch(`${PREFIX}/orders/${id}/status`).set('Authorization', admin.auth).send({ status: 'CONFIRMED' });
-    expect(confirm.status).toBe(200);
+    await payByWallet(customer.auth, id); // payment is what confirms the order
     const preparing = await api.patch(`${PREFIX}/orders/${id}/status`).set('Authorization', admin.auth).send({ status: 'PREPARING' });
     expect(preparing.status).toBe(200);
     const sent = await api.patch(`${PREFIX}/orders/${id}/status`).set('Authorization', admin.auth).send({ status: 'SENT' });
@@ -337,8 +348,7 @@ describe('Checkout, order status machine, and visibility', () => {
     expect(tooEarly.status).toBe(409);
 
     // Only admin can confirm a freshly-placed order.
-    const confirm = await api.patch(`${PREFIX}/orders/${id}/status`).set('Authorization', admin.auth).send({ status: 'CONFIRMED' });
-    expect(confirm.status).toBe(200);
+    await payByWallet(customer.auth, id); // payment is what confirms the order
 
     // Seller-forbidden targets, even from a legal starting state.
     const toDelivered = await api.patch(`${PREFIX}/orders/${id}/status`).set('Authorization', seller.auth).send({ status: 'DELIVERED' });
@@ -369,7 +379,7 @@ describe('Checkout, order status machine, and visibility', () => {
 
     await api.post(`${PREFIX}/cart/items`).set('Authorization', customer.auth).send({ productId: product.id, qty: 1 });
     const order = await api.post(`${PREFIX}/orders/checkout`).set('Authorization', customer.auth).send({});
-    await api.patch(`${PREFIX}/orders/${order.body.data.id}/status`).set('Authorization', admin.auth).send({ status: 'CONFIRMED' });
+    await payByWallet(customer.auth, order.body.data.id);
 
     // otherSeller's store has no item in this order -> forbidden, not just "not found leaked".
     const res = await api.patch(`${PREFIX}/orders/${order.body.data.id}/status`).set('Authorization', otherSeller.auth).send({ status: 'PREPARING' });
@@ -914,6 +924,50 @@ describe('Payments', () => {
     expect(secondPayment.status).toBe('SUCCESS');
   });
 
+  test('a second successful gateway capture is queued for reversal once, including after a later cancellation', async () => {
+    const product = await makeApprovedProduct(seller.auth, admin.auth, category.id, { price: 15000, stock: 5 });
+    await api.post(`${PREFIX}/cart/items`).set('Authorization', customer.auth).send({ productId: product.id, qty: 1 });
+    const order = await api.post(`${PREFIX}/orders/checkout`).set('Authorization', customer.auth).send({});
+    const orderId = order.body.data.id;
+    const init = () => api.post(`${PREFIX}/payments`).set('Authorization', customer.auth).send({ orderId, method: 'GATEWAY' });
+    const first = await init();
+    const second = await init();
+    for (const attempt of [first, second]) {
+      const body = { transactionRef: attempt.body.data.transactionRef, success: true };
+      const { signature } = signGatewayPayload(body);
+      // eslint-disable-next-line no-await-in-loop
+      await api.post(`${PREFIX}/payments/gateway/callback`).set('x-gateway-signature', signature).send(body);
+    }
+
+    expect(await prisma.paymentRefund.count({ where: { paymentId: first.body.data.id } })).toBe(0);
+    expect(await prisma.paymentRefund.count({ where: { paymentId: second.body.data.id } })).toBe(1);
+
+    const cancel = await api.patch(`${PREFIX}/orders/${orderId}/status`).set('Authorization', admin.auth).send({ status: 'CANCELLED' });
+    expect(cancel.status).toBe(200);
+    expect(await prisma.paymentRefund.count({ where: { orderId } })).toBe(2); // one per captured payment
+  });
+
+  test('an unpaid order cannot be confirmed by an admin', async () => {
+    const product = await makeApprovedProduct(seller.auth, admin.auth, category.id, { price: 15000, stock: 5 });
+    await api.post(`${PREFIX}/cart/items`).set('Authorization', customer.auth).send({ productId: product.id, qty: 1 });
+    const order = await api.post(`${PREFIX}/orders/checkout`).set('Authorization', customer.auth).send({});
+    const res = await api.patch(`${PREFIX}/orders/${order.body.data.id}/status`).set('Authorization', admin.auth).send({ status: 'CONFIRMED' });
+    expect(res.status).toBe(409);
+    const unchanged = await prisma.order.findUnique({ where: { id: order.body.data.id } });
+    expect(unchanged.status).toBe('PENDING');
+  });
+
+  test('concurrent cancellations restock only once', async () => {
+    const product = await makeApprovedProduct(seller.auth, admin.auth, category.id, { price: 15000, stock: 5 });
+    await api.post(`${PREFIX}/cart/items`).set('Authorization', customer.auth).send({ productId: product.id, qty: 2 });
+    const order = await api.post(`${PREFIX}/orders/checkout`).set('Authorization', customer.auth).send({});
+    const cancel = () => api.patch(`${PREFIX}/orders/${order.body.data.id}/status`).set('Authorization', admin.auth).send({ status: 'CANCELLED' });
+    const results = await Promise.all([cancel(), cancel()]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    const after = await prisma.storeProduct.findUnique({ where: { id: product.id } });
+    expect(after.stock).toBe(5);
+  });
+
   test('a late gateway callback cannot resurrect an order that was cancelled in the meantime', async () => {
     const product = await makeApprovedProduct(seller.auth, admin.auth, category.id, { price: 15000, stock: 5 });
     await api.post(`${PREFIX}/cart/items`).set('Authorization', customer.auth).send({ productId: product.id, qty: 1 });
@@ -935,6 +989,12 @@ describe('Payments', () => {
     expect(payment.status).toBe('SUCCESS'); // ...the charge is still recorded as captured...
     const stillCancelled = await prisma.order.findUnique({ where: { id: order.body.data.id } });
     expect(stillCancelled.status).toBe('CANCELLED'); // ...but it never got resurrected out of its terminal state
+
+    // ...and exactly one reversal is queued, even if the callback is replayed.
+    await api.post(`${PREFIX}/payments/gateway/callback`).set('x-gateway-signature', signature).send(body);
+    const refunds = await prisma.paymentRefund.findMany({ where: { paymentId: gwPay.body.data.id } });
+    expect(refunds.length).toBe(1);
+    expect(refunds[0].status).toBe('REQUESTED');
   });
 
   test('checkout rejects an addressId that does not belong to the checking-out customer (IDOR guard)', async () => {

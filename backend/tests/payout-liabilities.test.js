@@ -91,6 +91,18 @@ async function payWallet(customerAuth, orderId) {
   return res.body.data;
 }
 
+/** Funds the order owner's wallet and pays the order (fulfilment requires a successful payment). */
+async function payByWallet(customerAuth, orderId) {
+  const order = await prisma.order.findUnique({ where: { id: orderId } });
+  await prisma.wallet.upsert({
+    where: { userId: order.userId },
+    update: { balance: { increment: order.total } },
+    create: { userId: order.userId, balance: order.total },
+  });
+  const res = await api.post(`${PREFIX}/payments`).set('Authorization', customerAuth).send({ orderId, method: 'WALLET' });
+  expect(res.status).toBe(201);
+}
+
 /** Checks out `qty` of `storeProduct`, pays via WALLET, and drives the order all the way to DELIVERED (triggers settlement). Unlike `fullyDeliverOrder` below, this leaves a real SUCCESS WALLET Payment behind, which the P2.8-A test needs in order to drive a real POST /orders/:id/refund afterward. */
 async function payAndDeliverOrder(customerAuth, adminAuth, storeProduct, qty) {
   await api.post(`${PREFIX}/cart/items`).set('Authorization', customerAuth).send({ productId: storeProduct.id, qty });
@@ -103,12 +115,12 @@ async function payAndDeliverOrder(customerAuth, adminAuth, storeProduct, qty) {
   return { res, order: await prisma.order.findUnique({ where: { id: orderId }, include: { items: true } }) };
 }
 
-/** Checks out `qty` of `storeProduct` and drives the order all the way to DELIVERED (triggers settlement) — same pattern as order-settlement.test.js's checkoutToSent, extended one step further. No payment step: admin status transitions don't require one (see ORDER_TRANSITIONS). */
+/** Checks out `qty` of `storeProduct` and drives the order all the way to DELIVERED (triggers settlement) — same pattern as order-settlement.test.js's checkoutToSent, extended one step further. Paid by wallet, which also confirms the order. */
 async function fullyDeliverOrder(customerAuth, adminAuth, storeProduct, qty) {
   await api.post(`${PREFIX}/cart/items`).set('Authorization', customerAuth).send({ productId: storeProduct.id, qty });
   const created = await api.post(`${PREFIX}/orders/checkout`).set('Authorization', customerAuth).send({});
   const orderId = created.body.data.id;
-  await api.patch(`${PREFIX}/orders/${orderId}/status`).set('Authorization', adminAuth).send({ status: 'CONFIRMED' });
+  await payByWallet(customerAuth, orderId);
   await api.patch(`${PREFIX}/orders/${orderId}/status`).set('Authorization', adminAuth).send({ status: 'PREPARING' });
   await api.patch(`${PREFIX}/orders/${orderId}/status`).set('Authorization', adminAuth).send({ status: 'SENT' });
   const res = await api.patch(`${PREFIX}/orders/${orderId}/status`).set('Authorization', adminAuth).send({ status: 'DELIVERED' });
@@ -120,7 +132,7 @@ async function checkoutToSent(customerAuth, adminAuth, storeProduct, qty) {
   await api.post(`${PREFIX}/cart/items`).set('Authorization', customerAuth).send({ productId: storeProduct.id, qty });
   const created = await api.post(`${PREFIX}/orders/checkout`).set('Authorization', customerAuth).send({});
   const orderId = created.body.data.id;
-  await api.patch(`${PREFIX}/orders/${orderId}/status`).set('Authorization', adminAuth).send({ status: 'CONFIRMED' });
+  await payByWallet(customerAuth, orderId);
   await api.patch(`${PREFIX}/orders/${orderId}/status`).set('Authorization', adminAuth).send({ status: 'PREPARING' });
   await api.patch(`${PREFIX}/orders/${orderId}/status`).set('Authorization', adminAuth).send({ status: 'SENT' });
   return prisma.order.findUnique({ where: { id: orderId }, include: { items: true } });
@@ -576,7 +588,7 @@ describe('P2.8-A — Receivable-backed liability recovery (real refund -> real s
     // Step 2 — REAL refund. Produces the SellerPayoutLiability with its
     // ledgerReceivableEntryId set (P2.9 — Model C), not `makeLiability()`.
     const refundRes = await api.post(`${PREFIX}/orders/${refundedOrder.id}/refund`).set('Authorization', adminR.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(refundRes.status).toBe(200);
 
     const refund = await prisma.paymentRefund.findUnique({ where: { id: refundRes.body.data.refund.id } });
@@ -733,7 +745,7 @@ describe('P2.8-D1 — Financial lifecycle reconciliation (settlement -> recovery
     // additional SELLER_WALLET leg is posted here — there is nothing left
     // to debit).
     const refundRes = await api.post(`${PREFIX}/orders/${firstOrder.id}/refund`).set('Authorization', adminD.auth)
-      .send({ items: [{ orderItemId: firstItem.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: firstItem.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(refundRes.status).toBe(200);
 
     const refund = await prisma.paymentRefund.findUnique({ where: { id: refundRes.body.data.refund.id } });

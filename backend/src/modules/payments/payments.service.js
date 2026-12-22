@@ -85,10 +85,17 @@ async function payWithWallet(order, userId) {
  * returns once a provider is wired in; the uniqueness requirement stays.
  */
 async function initGatewayPayment(order) {
-  return prisma.payment.create({
-    data: {
-      orderId: order.id, method: 'GATEWAY', amount: order.total, status: 'PENDING', transactionRef: `PENDING-${order.orderNumber}-${crypto.randomBytes(8).toString('hex')}`,
-    },
+  return prisma.$transaction(async (tx) => {
+    // Lock the order row and re-check PENDING, so no new attempt can be
+    // opened for an order that was just paid or cancelled.
+    const stillPending = await tx.order.updateMany({ where: { id: order.id, status: 'PENDING' }, data: { status: 'PENDING' } });
+    if (stillPending.count === 0) throw ApiError.conflict('این سفارش قبلاً پرداخت شده یا در وضعیت دیگری است');
+
+    return tx.payment.create({
+      data: {
+        orderId: order.id, method: 'GATEWAY', amount: order.total, status: 'PENDING', transactionRef: `PENDING-${order.orderNumber}-${crypto.randomBytes(8).toString('hex')}`,
+      },
+    });
   });
 }
 
@@ -154,19 +161,13 @@ async function confirmGateway(transactionRef, success) {
 
     const order = await tx.order.findUnique({ where: { id: payment.orderId } });
     let orderClaimCount = null;
+    let surplusRefund = null;
 
     if (success) {
-      // Conditional, not unconditional: an order can leave PENDING for reasons
-      // that have nothing to do with this payment (most importantly, an admin
-      // cancelling an abandoned order, which restocks it — see
-      // orders.service.js updateStatus). A gateway callback can arrive late or
-      // be redelivered well after that happens. Blindly setting status:
-      // 'CONFIRMED' here would resurrect a CANCELLED order — reversing the
-      // ORDER_TRANSITIONS state machine's rule that CANCELLED is terminal —
-      // while the stock it freed stays sold. The payment itself is still
-      // marked SUCCESS above (money was genuinely captured), it just no
-      // longer auto-confirms an order that has moved on; that needs manual
-      // reconciliation/refund, not a silent state-machine violation.
+      // Conditional, not unconditional: the order may already have been
+      // cancelled, or paid by another attempt. The charge is still recorded
+      // as SUCCESS (money was captured), but the order is never revived —
+      // the surplus capture is queued for reversal below.
       const orderClaim = await tx.order.updateMany({ where: { id: payment.orderId, status: 'PENDING' }, data: { status: 'CONFIRMED' } });
       orderClaimCount = orderClaim.count;
 
@@ -178,21 +179,35 @@ async function confirmGateway(transactionRef, success) {
         actorId: null,
         amount: payment.amount,
       });
+
+      // Surplus capture: record a REQUESTED refund in the same transaction.
+      // An admin confirms the real reversal via mark-processed, which posts
+      // PAYMENT_REVERSED. The key matches the cancellation path's, so a later
+      // cancellation cannot refund this payment a second time.
+      if (orderClaimCount === 0) {
+        surplusRefund = await refundGateway(
+          payment.id, payment.amount, `cancel-refund:${payment.id}`,
+          { id: order.userId }, 'PRE_DELIVERY_CANCELLATION', tx,
+        );
+      }
     }
 
     return {
-      claimed: true, order, orderClaimCount,
+      claimed: true, order, orderClaimCount, surplusRefund,
     };
   });
 
   if (!txResult.claimed) return prisma.payment.findUnique({ where: { id: payment.id } });
 
-  const { order, orderClaimCount } = txResult;
+  const { order, orderClaimCount, surplusRefund } = txResult;
   if (success) {
     if (orderClaimCount === 0) {
-      logger.error(`Gateway payment ${payment.id} succeeded for order ${order.orderNumber} but the order is no longer PENDING (now ${order.status}) — order left as-is, needs manual reconciliation`);
+      logger.error(`Gateway payment ${payment.id} succeeded for order ${order.orderNumber} which was no longer PENDING — order left as-is, refund ${surplusRefund.id} awaits manual confirmation`);
+      await pushNotification({ icon: 'i-wallet', text: `پرداخت اضافی سفارش ${order.orderNumber} نیاز به استرداد دارد (شناسه استرداد ${surplusRefund.id})`, scope: 'ROLE', targetRole: 'ADMIN' });
+      await pushNotification({ icon: 'i-wallet', text: `پرداخت سفارش ${order.orderNumber} دریافت شد اما سفارش دیگر قابل پرداخت نبود؛ مبلغ برای استرداد ثبت شد`, scope: 'USER', targetUserId: order.userId });
+    } else {
+      await pushNotification({ icon: 'i-wallet', text: `پرداخت سفارش ${order.orderNumber} با موفقیت انجام شد`, scope: 'USER', targetUserId: order.userId });
     }
-    await pushNotification({ icon: 'i-wallet', text: `پرداخت سفارش ${order.orderNumber} با موفقیت انجام شد`, scope: 'USER', targetUserId: order.userId });
   } else {
     await pushNotification({ icon: 'i-wallet', text: `پرداخت سفارش ${order.orderNumber} ناموفق بود`, scope: 'USER', targetUserId: order.userId });
   }

@@ -32,6 +32,9 @@ const refundOrderSchema = z.object({
     qty: z.number().int('تعداد باید عدد صحیح باشد').positive('تعداد باید بزرگ‌تر از صفر باشد'),
   })).min(1, 'حداقل یک قلم برای استرداد لازم است'),
   reason: z.string().max(500).optional(),
+  // Required: the client generates one per intended refund and re-sends the
+  // same value on every retry of it.
+  idempotencyKey: z.string().uuid('کلید idempotency نامعتبر است'),
 });
 
 module.exports = {

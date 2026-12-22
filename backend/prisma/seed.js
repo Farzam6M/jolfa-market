@@ -11,7 +11,30 @@ const ROLES = [
   { key: 'SUPER_ADMIN', name: 'مدیر اصلی سایت' },
 ];
 
+/**
+ * Super Admin credentials must be supplied explicitly; there is no fallback.
+ * Values are never printed.
+ */
+function readSuperAdminCredentials() {
+  const mobile = process.env.SEED_SUPERADMIN_MOBILE;
+  const password = process.env.SEED_SUPERADMIN_PASSWORD;
+  if (!mobile || !password) {
+    throw new Error('SEED_SUPERADMIN_MOBILE and SEED_SUPERADMIN_PASSWORD must both be set before seeding.');
+  }
+  if (!/^09\d{9}$/.test(mobile)) {
+    throw new Error('SEED_SUPERADMIN_MOBILE must be 11 digits starting with 09.');
+  }
+  // 'ChangeMe@1404' was published as this script's old default: never accept it.
+  if (password.length < 12 || !/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/[0-9]/.test(password) || password === 'ChangeMe@1404') {
+    throw new Error('SEED_SUPERADMIN_PASSWORD must be at least 12 characters with upper case, lower case and a digit, and must not be a previously published default.');
+  }
+  return { mobile, password };
+}
+
 async function main() {
+  // Validated before the first write, so a misconfigured run changes nothing.
+  const credentials = readSuperAdminCredentials();
+
   console.log('Seeding roles...');
   for (const r of ROLES) {
     await prisma.role.upsert({
@@ -21,12 +44,12 @@ async function main() {
 
   console.log('Seeding super admin...');
   const superAdminRole = await prisma.role.findUnique({ where: { key: 'SUPER_ADMIN' } });
-  const passwordHash = await bcrypt.hash(process.env.SEED_SUPERADMIN_PASSWORD || 'ChangeMe@1404', 12);
+  const passwordHash = await bcrypt.hash(credentials.password, 12);
   // Mobile MUST match the `^09\d{9}$` format enforced by auth.validation.js's loginSchema —
   // a non-conforming value (e.g. the literal string "superadmin") would pass the DB write
   // here but then be rejected by request validation on every future /auth/login attempt,
   // permanently locking the seeded account out.
-  const superAdminMobile = process.env.SEED_SUPERADMIN_MOBILE || '09999999999';
+  const superAdminMobile = credentials.mobile;
   const superAdmin = await prisma.user.upsert({
     where: { mobile: superAdminMobile },
     update: {},

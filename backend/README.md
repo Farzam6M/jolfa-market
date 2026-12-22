@@ -96,7 +96,7 @@ controller, so a controller body never has to re-check "is this data valid" or
 cp .env.example .env        # fill in a real DATABASE_URL and strong JWT secrets
 npm install
 npm run prisma:migrate      # creates the database schema
-npm run seed                # roles + super-admin (SEED_SUPERADMIN_MOBILE, else '09999999999'; SEED_SUPERADMIN_PASSWORD, else 'ChangeMe@1404') + base categories
+npm run seed                # roles + super-admin + base categories; requires SEED_SUPERADMIN_MOBILE and SEED_SUPERADMIN_PASSWORD (no defaults)
 npm run dev                 # http://localhost:4000/api/v1
 ```
 

@@ -1,4 +1,3 @@
-const crypto = require('crypto');
 const { prisma } = require('../../config/database');
 const ApiError = require('../../utils/ApiError');
 const { generateOrderNumber } = require('../../utils/orderNumber');
@@ -37,6 +36,54 @@ const ORDER_TRANSITIONS = {
 // if the request otherwise looks well-formed — because those carry
 // payment/refund/customer-facing consequences reserved for admin.
 const SELLER_ALLOWED_STATUS_TARGETS = ['PREPARING', 'SENT'];
+
+/** Statuses an order may only enter once it has actually been paid for. */
+const FULFILMENT_STATUSES = ['CONFIRMED', 'PREPARING', 'SENT', 'DELIVERED'];
+
+/**
+ * The payment that funds this order: SUCCESS, covering the full total, and not
+ * a surplus capture already earmarked for reversal (see
+ * payments.service.js#confirmGateway).
+ */
+function findFundingPayment(tx, order) {
+  return tx.payment.findFirst({
+    where: {
+      orderId: order.id,
+      status: 'SUCCESS',
+      amount: { gte: order.total },
+      refunds: { none: { origin: 'PRE_DELIVERY_CANCELLATION' } },
+    },
+    orderBy: { createdAt: 'asc' },
+  });
+}
+
+/**
+ * Returns the stored result of an earlier delivered-order refund made with the
+ * same key, or null. Reusing a key for different items is rejected.
+ */
+async function findRefundReplay(client, storedKey, requestedQty) {
+  const existing = await client.paymentRefund.findUnique({
+    where: { idempotencyKey: storedKey },
+    include: { reversals: { include: { settlement: { select: { orderItemId: true } } } } },
+  });
+  if (!existing) return null;
+
+  const { reversals, ...refund } = existing;
+  const recordedQty = new Map();
+  reversals.forEach((r) => {
+    const id = r.settlement.orderItemId;
+    recordedQty.set(id, (recordedQty.get(id) || 0) + r.refundedQty);
+  });
+  const sameRequest = recordedQty.size === requestedQty.size
+    && [...requestedQty].every(([id, qty]) => recordedQty.get(id) === qty);
+  if (!sameRequest) {
+    throw ApiError.conflict('این کلید idempotency قبلاً برای استرداد دیگری استفاده شده است');
+  }
+
+  return {
+    refund, totalCustomerRefund: Number(refund.amount), itemsRefunded: reversals.length, replayed: true,
+  };
+}
 
 /**
  * Order-safe identity view of the StoreProduct behind an OrderItem.
@@ -498,10 +545,10 @@ async function settleDeliveredOrder(tx, order) {
  * status, so a cancelled order can never leave stock permanently short.
  */
 async function updateStatus(orderId, status, actor) {
-  // `payments` included here (in addition to `items`) so a CANCELLED
-  // transition can look for a SUCCESS payment to refund — see the
-  // Phase 4 refund block below.
-  const order = await prisma.order.findUnique({ where: { id: orderId }, include: { items: true, payments: true } });
+  // Read outside the transaction for authorization and transition checks
+  // only. The status seen here is re-asserted atomically inside it, and
+  // payments are always read fresh inside the transaction.
+  const order = await prisma.order.findUnique({ where: { id: orderId }, include: { items: true } });
   if (!order) throw ApiError.notFound('سفارش یافت نشد');
 
   const isAdmin = actor.permissions.includes('*') || actor.permissions.includes(PERMISSIONS.ORDERS_UPDATE_STATUS);
@@ -536,38 +583,32 @@ async function updateStatus(orderId, status, actor) {
   let settled = true; // stays true (=> run the side-effects below) for every non-DELIVERED transition, exactly as before.
 
   const updated = await prisma.$transaction(async (tx) => {
-    if (status === 'DELIVERED') {
-      // Atomic claim: order flips SENT -> DELIVERED only if it is STILL
-      // SENT right now, inside this transaction — deliberately re-checked
-      // here rather than trusting `order.status` (read from `order` above,
-      // BEFORE this transaction started and therefore possibly stale). Two
-      // concurrent DELIVERED requests for the same order (double click,
-      // retried webhook, etc.) can otherwise both pass the ORDER_TRANSITIONS
-      // check above and both attempt to settle — this makes "is it still
-      // SENT" and "flip it to DELIVERED" one atomic DB operation, the same
-      // compare-and-swap pattern used for stock (checkout) and payments
-      // (payWithWallet claiming PENDING->CONFIRMED; historical COD orders
-      // claimed PENDING->CONFIRMED the same way before COD was closed out
-      // as an unsupported payment method — see payments.service.js#pay).
-      const claimed = await tx.order.updateMany({ where: { id: orderId, status: 'SENT' }, data: { status } });
-      if (claimed.count === 0) {
-        // Lost the race to a concurrent request that already delivered
-        // this order. Graceful no-op: do NOT settle again and do NOT
-        // credit any seller's wallet a second time — just report back
-        // whatever the order's status actually is now.
+    // Atomic compare-and-swap for EVERY transition: the order moves only if
+    // it is still in the status that was validated above. A concurrent
+    // request that changed it first wins, so a CANCELLED order can never be
+    // overwritten and side effects (restock, refund, settlement) run once.
+    const claimed = await tx.order.updateMany({ where: { id: orderId, status: order.status }, data: { status } });
+    if (claimed.count === 0) {
+      if (status === 'DELIVERED') {
+        // Duplicate delivery request: graceful no-op, no second settlement.
         settled = false;
         return tx.order.findUnique({ where: { id: orderId } });
       }
-      // Settlement runs in the SAME transaction as the claim above: if any
-      // part of it fails (missing wallet, commission resolution error,
-      // etc.) the whole transaction — including the SENT->DELIVERED flip
-      // itself — rolls back, leaving the order on SENT so this call can be
-      // safely retried instead of getting stuck half-delivered/half-settled.
-      await settleDeliveredOrder(tx, { ...order, status });
-      return tx.order.findUnique({ where: { id: orderId } });
+      throw ApiError.conflict('وضعیت سفارش هم‌زمان توسط درخواست دیگری تغییر کرد؛ لطفاً دوباره بررسی کنید');
     }
 
-    const result = await tx.order.update({ where: { id: orderId }, data: { status } });
+    // No fulfilment (and therefore no settlement) without a successful
+    // payment. Throwing here rolls the status claim back.
+    if (FULFILMENT_STATUSES.includes(status) && !(await findFundingPayment(tx, order))) {
+      throw ApiError.conflict('برای این سفارش پرداخت موفقی ثبت نشده است');
+    }
+
+    if (status === 'DELIVERED') {
+      // Same transaction as the claim: a settlement failure leaves the
+      // order on SENT so the request can be retried.
+      await settleDeliveredOrder(tx, { ...order, status });
+    }
+
     if (status === 'CANCELLED') {
       for (const item of order.items) {
         // eslint-disable-next-line no-await-in-loop
@@ -587,12 +628,16 @@ async function updateStatus(orderId, status, actor) {
       //   - GATEWAY only gets a REQUESTED PaymentRefund — no gateway API
       //     is ever called; an admin confirms the real reversal later via
       //     PATCH /admin/payment-refunds/:id/mark-processed.
-      // idempotencyKey is deterministic per-payment (not random) so that
-      // if this exact transition were ever retried, the refund functions'
-      // own idempotency guard (PaymentRefund.idempotencyKey @unique) makes
-      // the retry a no-op instead of a second refund.
-      const succeededPayment = order.payments.find((p) => p.status === 'SUCCESS');
-      if (succeededPayment) {
+      // idempotencyKey is deterministic per-payment, shared with
+      // payments.service.js#confirmGateway's surplus-capture refund, so one
+      // payment can never get two cancellation refunds.
+      //
+      // Every SUCCESS payment is refunded, not only the first one.
+      const succeededPayments = await tx.payment.findMany({
+        where: { orderId, status: 'SUCCESS' }, orderBy: { createdAt: 'asc' },
+      });
+      // eslint-disable-next-line no-restricted-syntax, no-await-in-loop
+      for (const succeededPayment of succeededPayments) {
         const idempotencyKey = `cancel-refund:${succeededPayment.id}`;
         if (succeededPayment.method === 'WALLET') {
           const refund = await refundWallet(succeededPayment.id, succeededPayment.amount, idempotencyKey, actor, 'PRE_DELIVERY_CANCELLATION', tx);
@@ -623,7 +668,7 @@ async function updateStatus(orderId, status, actor) {
         }
       }
     }
-    return result;
+    return tx.order.findUnique({ where: { id: orderId } });
   });
 
   if (settled) {
@@ -678,17 +723,32 @@ async function updateStatus(orderId, status, actor) {
  * refund more than the item's original qty — Postgres aborts the loser
  * with a serialization failure instead, which surfaces here as a 409.
  */
-async function refundDeliveredOrder(orderId, items, reason, actor) {
+async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKey) {
   if (!items || !items.length) throw ApiError.badRequest('حداقل یک قلم برای استرداد لازم است');
+  if (!idempotencyKey) throw ApiError.badRequest('کلید idempotency برای استرداد الزامی است');
+
+  // Lines naming the same item are summed first, so the remaining-quantity
+  // check below always sees the cumulative quantity of this request.
+  const requestedQty = new Map();
+  items.forEach(({ orderItemId, qty }) => {
+    if (!Number.isInteger(qty) || qty <= 0) throw ApiError.badRequest('تعداد استرداد باید بزرگ‌تر از صفر باشد');
+    requestedQty.set(orderItemId, (requestedQty.get(orderItemId) || 0) + qty);
+  });
+  const storedKey = `delivered-refund:${orderId}:${idempotencyKey.toLowerCase()}`;
 
   let result;
   try {
     result = await prisma.$transaction(async (tx) => {
-      const order = await tx.order.findUnique({ where: { id: orderId }, include: { payments: true } });
+      // Checked before any state validation: a retry of a refund that fully
+      // refunded the payment must still return its original result.
+      const replay = await findRefundReplay(tx, storedKey, requestedQty);
+      if (replay) return replay;
+
+      const order = await tx.order.findUnique({ where: { id: orderId } });
       if (!order) throw ApiError.notFound('سفارش یافت نشد');
       if (order.status !== 'DELIVERED') throw ApiError.conflict('فقط سفارش تحویل‌داده‌شده قابل استرداد است');
 
-      const payment = order.payments.find((p) => p.status === 'SUCCESS');
+      const payment = await findFundingPayment(tx, order);
       if (!payment) throw ApiError.conflict('پرداخت موفقی برای این سفارش یافت نشد یا قبلاً به‌طور کامل استرداد شده است');
 
       // Pass 1 — validate every requested line and compute its refund
@@ -701,8 +761,8 @@ async function refundDeliveredOrder(orderId, items, reason, actor) {
       let totalCommission = 0; // Ledger REFUND's PLATFORM_REVENUE debit.
 
       // eslint-disable-next-line no-restricted-syntax
-      for (const line of items) {
-        if (!line.qty || line.qty <= 0) throw ApiError.badRequest('تعداد استرداد باید بزرگ‌تر از صفر باشد');
+      for (const [orderItemId, qty] of requestedQty) {
+        const line = { orderItemId, qty };
 
         // eslint-disable-next-line no-await-in-loop
         const orderItem = await tx.orderItem.findUnique({
@@ -758,10 +818,19 @@ async function refundDeliveredOrder(orderId, items, reason, actor) {
       // which also bakes in the non-refundable shipping fee. Passing this
       // override lets refundWallet flip Payment -> REFUNDED once all items
       // are refunded, without ever refunding shipping itself.
-      const idempotencyKey = crypto.randomUUID();
+      // Cumulative amount guard, independent of the per-item quantity checks:
+      // all refunds on this payment can never exceed the order's item total.
+      const prior = await tx.paymentRefund.aggregate({
+        where: { paymentId: payment.id, status: { not: 'FAILED' } },
+        _sum: { amount: true },
+      });
+      if (Number(prior._sum.amount || 0) + totalCustomerRefund > Number(order.subtotal)) {
+        throw ApiError.conflict('مجموع مبلغ استرداد از مبلغ اقلام سفارش بیشتر می‌شود');
+      }
+
       const refund = payment.method === 'WALLET'
-        ? await refundWallet(payment.id, totalCustomerRefund, idempotencyKey, actor, 'POST_DELIVERY_REFUND', tx, Number(order.subtotal))
-        : await refundGateway(payment.id, totalCustomerRefund, idempotencyKey, actor, 'POST_DELIVERY_REFUND', tx);
+        ? await refundWallet(payment.id, totalCustomerRefund, storedKey, actor, 'POST_DELIVERY_REFUND', tx, Number(order.subtotal))
+        : await refundGateway(payment.id, totalCustomerRefund, storedKey, actor, 'POST_DELIVERY_REFUND', tx);
 
       // Pass 2 — the money movement. The customer refund must be able to
       // complete even if a seller's wallet can no longer fully cover their
@@ -968,6 +1037,13 @@ async function refundDeliveredOrder(orderId, items, reason, actor) {
       return { refund: finalRefund, totalCustomerRefund, itemsRefunded: refundLines.length };
     }, { isolationLevel: 'Serializable' });
   } catch (err) {
+    // A concurrent request with the SAME key may have committed first:
+    // return its result instead of an error.
+    const duplicateKey = err.code === 'P2002' && err.meta?.target?.includes('idempotencyKey');
+    if (err.code === 'P2034' || duplicateKey) {
+      const replay = await findRefundReplay(prisma, storedKey, requestedQty);
+      if (replay) return replay;
+    }
     // A Serializable transaction conflict (Prisma P2034) means this refund
     // lost a race with another concurrent refund touching the same
     // item(s) — surfaces as a clean 409 rather than a raw Prisma error, so
@@ -977,7 +1053,7 @@ async function refundDeliveredOrder(orderId, items, reason, actor) {
     throw err;
   }
 
-  await logAdminActivity(actor.id, `استرداد سفارش ${orderId} (${result.itemsRefunded} قلم)`);
+  if (!result.replayed) await logAdminActivity(actor.id, `استرداد سفارش ${orderId} (${result.itemsRefunded} قلم)`);
   return result;
 }
 

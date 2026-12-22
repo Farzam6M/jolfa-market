@@ -304,7 +304,7 @@ describe('Delivered-order refund (settlement clawback)', () => {
     const sellerWalletBefore = await prisma.wallet.findUnique({ where: { userId: seller.user.id } });
 
     const refundRes = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 2 }], reason: 'تست استرداد کامل' });
+      .send({ items: [{ orderItemId: item.id, qty: 2 }], reason: 'تست استرداد کامل', idempotencyKey: crypto.randomUUID() });
     expect(refundRes.status).toBe(200);
 
     const customerWalletAfter = await prisma.wallet.findUnique({ where: { userId: customer.user.id } });
@@ -332,7 +332,7 @@ describe('Delivered-order refund (settlement clawback)', () => {
     const before = await prisma.orderItemSettlement.findUnique({ where: { orderItemId: item.id } });
 
     const refundRes = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(refundRes.status).toBe(200);
 
     const after = await prisma.orderItemSettlement.findUnique({ where: { orderItemId: item.id } });
@@ -352,7 +352,7 @@ describe('Delivered-order refund (settlement clawback)', () => {
 
     const sellerWalletBefore = await prisma.wallet.findUnique({ where: { userId: seller.user.id } });
     const refundRes = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(refundRes.status).toBe(200);
     const sellerWalletAfter = await prisma.wallet.findUnique({ where: { userId: seller.user.id } });
 
@@ -382,7 +382,7 @@ describe('Delivered-order refund (settlement clawback)', () => {
     const seller2WalletBefore = await prisma.wallet.findUnique({ where: { userId: seller2.user.id } });
 
     const refundRes = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item1.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item1.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(refundRes.status).toBe(200);
 
     const settlement2After = await prisma.orderItemSettlement.findUnique({ where: { orderItemId: item2.id } });
@@ -405,7 +405,7 @@ describe('Delivered-order refund (settlement clawback)', () => {
 
     const customerWalletBefore = await prisma.wallet.findUnique({ where: { userId: customer.user.id } });
     const firstRefund = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(firstRefund.status).toBe(200);
 
     const customerWalletAfter = await prisma.wallet.findUnique({ where: { userId: customer.user.id } });
@@ -413,7 +413,7 @@ describe('Delivered-order refund (settlement clawback)', () => {
 
     // 2 units remain refundable — a second partial refund for the rest succeeds.
     const secondRefund = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 2 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 2 }], idempotencyKey: crypto.randomUUID() });
     expect(secondRefund.status).toBe(200);
 
     const reversals = await prisma.orderItemSettlementReversal.findMany({ where: { settlementId: settlement.id } });
@@ -429,7 +429,7 @@ describe('Delivered-order refund (settlement clawback)', () => {
     const item = orderWithItems.items[0];
 
     const over = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 3 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 3 }], idempotencyKey: crypto.randomUUID() });
     expect(over.status).toBe(409);
 
     const settlement = await prisma.orderItemSettlement.findUnique({ where: { orderItemId: item.id } });
@@ -450,7 +450,7 @@ describe('Delivered-order refund (settlement clawback)', () => {
     const customerWalletBefore = await prisma.wallet.findUnique({ where: { userId: customer.user.id } });
 
     const res = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(res.status).toBe(200); // the customer refund succeeds despite the seller shortfall
 
     const sellerWallet = await prisma.wallet.findUnique({ where: { userId: seller.user.id } });
@@ -488,7 +488,7 @@ describe('Delivered-order refund (settlement clawback)', () => {
     const customerWalletBefore = await prisma.wallet.findUnique({ where: { userId: customer.user.id } });
 
     const res = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(res.status).toBe(200);
 
     const sellerWallet = await prisma.wallet.findUnique({ where: { userId: seller.user.id } });
@@ -518,12 +518,12 @@ describe('Delivered-order refund (settlement clawback)', () => {
     await prisma.wallet.update({ where: { userId: seller.user.id }, data: { balance: 0 } });
 
     const first = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(first.status).toBe(200);
 
     // Same item, already fully refunded — the pre-existing over-refund guard rejects it, same as before this fix.
     const retry = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(retry.status).toBe(409);
 
     const settlement = await prisma.orderItemSettlement.findUnique({ where: { orderItemId: item.id } });
@@ -570,7 +570,7 @@ describe('Delivered-order refund (settlement clawback)', () => {
 
     const customerWalletBefore = await prisma.wallet.findUnique({ where: { userId: customer.user.id } });
     const refundRes = await api.post(`${PREFIX}/orders/${withdrawOrder.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(refundRes.status).toBe(200); // customer refund succeeds even though the seller already withdrew the money
 
     const customerWalletAfter = await prisma.wallet.findUnique({ where: { userId: customer.user.id } });
@@ -620,7 +620,7 @@ describe('Delivered-order refund (settlement clawback)', () => {
     await prisma.wallet.update({ where: { userId: seller2.user.id }, data: { balance: 0 } });
 
     const res = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item1.id, qty: 1 }, { orderItemId: item2.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item1.id, qty: 1 }, { orderItemId: item2.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(res.status).toBe(200); // the whole refund succeeds — seller2's shortfall no longer blocks seller1's normal debit
 
     const seller1WalletAfter = await prisma.wallet.findUnique({ where: { userId: sellerA.user.id } });
@@ -636,6 +636,43 @@ describe('Delivered-order refund (settlement clawback)', () => {
     expect(liability2).not.toBeNull(); // seller2's uncollected clawback is tracked
   });
 
+  test('retrying with the same idempotencyKey returns the original refund and moves no more money', async () => {
+    const order = await addToCartAndCheckout(customer.auth, [{ storeProduct: product, qty: 2 }]);
+    await payWallet(customer.auth, order.id);
+    await advanceToDelivered(order.id, admin.auth);
+    const item = await prisma.orderItem.findFirst({ where: { orderId: order.id } });
+    const send = (body) => api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth).send(body);
+    const body = { items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() };
+
+    const first = await send(body);
+    const walletAfterFirst = await prisma.wallet.findUnique({ where: { userId: customer.user.id } });
+    const retry = await send(body);
+
+    expect(retry.status).toBe(200);
+    expect(retry.body.data.refund.id).toBe(first.body.data.refund.id);
+    const walletAfterRetry = await prisma.wallet.findUnique({ where: { userId: customer.user.id } });
+    expect(Number(walletAfterRetry.balance)).toBe(Number(walletAfterFirst.balance));
+    expect(await prisma.paymentRefund.count({ where: { orderId: order.id } })).toBe(1);
+
+    const reused = await send({ items: [{ orderItemId: item.id, qty: 2 }], idempotencyKey: body.idempotencyKey });
+    expect(reused.status).toBe(409);
+    const missing = await send({ items: body.items });
+    expect(missing.status).toBe(400);
+  });
+
+  test('repeating an item across lines cannot exceed its ordered quantity', async () => {
+    const order = await addToCartAndCheckout(customer.auth, [{ storeProduct: product, qty: 1 }]);
+    await payWallet(customer.auth, order.id);
+    await advanceToDelivered(order.id, admin.auth);
+    const item = await prisma.orderItem.findFirst({ where: { orderId: order.id } });
+
+    const res = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth).send({
+      items: [{ orderItemId: item.id, qty: 1 }, { orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID(),
+    });
+    expect(res.status).toBe(409);
+    expect(await prisma.paymentRefund.count({ where: { orderId: order.id } })).toBe(0);
+  });
+
   test('two concurrent refund requests for the same item: only one succeeds, never a double refund', async () => {
     const order = await addToCartAndCheckout(customer.auth, [{ storeProduct: product, qty: 1 }]);
     await payWallet(customer.auth, order.id);
@@ -644,8 +681,8 @@ describe('Delivered-order refund (settlement clawback)', () => {
     const item = orderWithItems.items[0];
 
     const [first, second] = await Promise.all([
-      api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth).send({ items: [{ orderItemId: item.id, qty: 1 }] }),
-      api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth).send({ items: [{ orderItemId: item.id, qty: 1 }] }),
+      api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth).send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() }),
+      api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth).send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() }),
     ]);
     const statuses = [first.status, second.status].sort((a, b) => a - b);
     expect(statuses[0]).toBe(200); // exactly one wins
@@ -794,7 +831,7 @@ describe('P2.4 — Ledger integration', () => {
     const settlement = await prisma.orderItemSettlement.findUnique({ where: { orderItemId: item.id } });
 
     const refundRes = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(refundRes.status).toBe(200);
 
     const refund = await prisma.paymentRefund.findUnique({ where: { id: refundRes.body.data.refund.id } });
@@ -843,7 +880,7 @@ describe('P2.4 — Ledger integration', () => {
     await prisma.wallet.update({ where: { userId: sellerE.user.id }, data: { balance: 0 } }); // force a full shortfall
 
     const refundRes = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(refundRes.status).toBe(200);
 
     const refund = await prisma.paymentRefund.findUnique({ where: { id: refundRes.body.data.refund.id } });
@@ -895,7 +932,7 @@ describe('P2.4 — Ledger integration', () => {
     const settlement = await prisma.orderItemSettlement.findUnique({ where: { orderItemId: item.id } });
 
     const refundRes = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(refundRes.status).toBe(200);
     const refundId = refundRes.body.data.refund.id;
 
@@ -932,7 +969,7 @@ describe('P2.4 — Ledger integration', () => {
     await prisma.wallet.update({ where: { userId: seller.user.id }, data: { balance: 0 } }); // force a full shortfall
 
     const refundRes = await api.post(`${PREFIX}/orders/${order.id}/refund`).set('Authorization', admin.auth)
-      .send({ items: [{ orderItemId: item.id, qty: 1 }] });
+      .send({ items: [{ orderItemId: item.id, qty: 1 }], idempotencyKey: crypto.randomUUID() });
     expect(refundRes.status).toBe(200);
     const refundId = refundRes.body.data.refund.id;
 
