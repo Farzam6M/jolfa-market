@@ -13,6 +13,7 @@ const { recoverSellerLiabilities } = require('../payout-liabilities/payout-liabi
 const {
   postSettlement, postRefund, postPaymentReversed,
 } = require('../ledger/ledger.service');
+const { getSellerAvailableFunds } = require('../ledger/seller-funds');
 
 const STATUS_LABELS = {
   PENDING: 'در انتظار', CONFIRMED: 'تایید شده', PREPARING: 'در حال آماده‌سازی', SENT: 'ارسال شده', DELIVERED: 'تحویل داده شده', CANCELLED: 'لغو شده',
@@ -439,9 +440,10 @@ async function settleDeliveredOrder(tx, order) {
     // eslint-disable-next-line no-await-in-loop
     const { rule, rate } = await resolveCommissionRate(item.storeId, categoryId);
 
-    const gross = Number(item.priceSnapshot) * item.qty;
-    const commission = Math.round((gross * Number(rate)) / 100);
-    const sellerEarning = gross - commission;
+    // Decimal, not float: 3000 at 1.15% is exactly 34.5 and must round to 35.
+    const gross = new Prisma.Decimal(item.priceSnapshot).times(item.qty);
+    const commission = gross.times(rate).dividedBy(100).toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP);
+    const sellerEarning = gross.minus(commission);
 
     // eslint-disable-next-line no-await-in-loop
     const settlement = await tx.orderItemSettlement.create({
@@ -476,7 +478,7 @@ async function settleDeliveredOrder(tx, order) {
 
     // History shows the gross earning as a CREDIT and each liability recovery
     // below as its own DEBIT, so CREDIT - DEBIT equals the balance movement.
-    if (sellerEarning > 0) {
+    if (sellerEarning.greaterThan(0)) {
       // eslint-disable-next-line no-await-in-loop
       const wallet = await tx.wallet.findUnique({ where: { userId: store.sellerId } });
       if (!wallet) throw ApiError.internal('کیف پول فروشنده برای تسویه یافت نشد');
@@ -702,16 +704,13 @@ async function updateStatus(orderId, status, actor) {
  * ever read here, never written.
  *
  * Wallet clawback is all-or-nothing only in the sense that this whole
- * $transaction is: every affected store's seller wallet is debited by an
- * atomic conditional updateMany (balance: {gte: amount}), the same
- * compare-and-swap pattern used everywhere else in this codebase for
- * wallet mutations (payWithWallet's debit, settleDeliveredOrder's credit).
+ * $transaction is. Each store's clawback is capped by both the wallet balance
+ * and the seller's own Ledger funds (see ledger/seller-funds.js).
  * Unlike a plain money mutation though, the CUSTOMER refund is not allowed
  * to fail just because a seller's wallet can no longer cover the full
  * clawback (e.g. the seller already withdrew it via a PayoutRequest) — see
- * SellerPayoutLiability's model comment. So when the full-amount debit
- * misses, this collects whatever the wallet currently holds (down to, but
- * never below, zero) and records the uncollected remainder as an additive
+ * SellerPayoutLiability's model comment. So this collects what it can (down
+ * to, but never below, zero) and records the uncollected remainder as an additive
  * SellerPayoutLiability row instead of throwing. Any OTHER kind of failure
  * (bad line, over-refund, a genuine concurrent-modification race caught by
  * Serializable) still throws and rolls back the whole transaction — no
@@ -776,8 +775,8 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
       // wallet is touched.
       const refundLines = [];
       const storeDebits = new Map(); // storeId -> { sellerId, amount }
-      let totalCustomerRefund = 0;
-      let totalCommission = 0; // Ledger REFUND's PLATFORM_REVENUE debit.
+      let totalCustomerRefund = new Prisma.Decimal(0);
+      let totalCommission = new Prisma.Decimal(0); // Ledger REFUND's PLATFORM_REVENUE debit.
 
       // eslint-disable-next-line no-restricted-syntax
       for (const [orderItemId, qty] of requestedQty) {
@@ -801,7 +800,7 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
           throw ApiError.conflict(`تعداد درخواستی برای استرداد «${orderItem.nameSnapshot}» بیشتر از تعداد قابل استرداد باقی‌مانده است`);
         }
 
-        const refundedGrossAmount = Number(orderItem.priceSnapshot) * line.qty;
+        const refundedGrossAmount = new Prisma.Decimal(orderItem.priceSnapshot).times(line.qty);
         // Commission is allocated cumulatively from the ORIGINAL charged
         // amount, so rounding can never add up to more than was charged and
         // the last unit returns exactly the remainder.
@@ -812,19 +811,19 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
         const commissionDue = chargedCommission.times(alreadyRefundedQty + line.qty)
           .dividedBy(orderItem.qty)
           .toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP);
-        const refundedCommissionAmount = Math.max(0, Math.min(
-          commissionDue.minus(reversedCommission).toNumber(),
-          chargedCommission.minus(reversedCommission).toNumber(),
+        const refundedCommissionAmount = Prisma.Decimal.max(0, Prisma.Decimal.min(
+          commissionDue.minus(reversedCommission),
+          chargedCommission.minus(reversedCommission),
           refundedGrossAmount,
         ));
-        const refundedSellerEarning = refundedGrossAmount - refundedCommissionAmount;
+        const refundedSellerEarning = refundedGrossAmount.minus(refundedCommissionAmount);
 
-        totalCustomerRefund += refundedGrossAmount;
-        totalCommission += refundedCommissionAmount;
+        totalCustomerRefund = totalCustomerRefund.plus(refundedGrossAmount);
+        totalCommission = totalCommission.plus(refundedCommissionAmount);
 
         const { storeId } = orderItem;
-        const existingDebit = storeDebits.get(storeId) || { sellerId: orderItem.store.sellerId, amount: 0 };
-        existingDebit.amount += refundedSellerEarning;
+        const existingDebit = storeDebits.get(storeId) || { sellerId: orderItem.store.sellerId, amount: new Prisma.Decimal(0) };
+        existingDebit.amount = existingDebit.amount.plus(refundedSellerEarning);
         storeDebits.set(storeId, existingDebit);
 
         refundLines.push({
@@ -858,12 +857,12 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
         where: { paymentId: payment.id, status: { not: 'FAILED' } },
         _sum: { amount: true },
       });
-      if (Number(prior._sum.amount || 0) + totalCustomerRefund > Number(order.subtotal)) {
+      if (totalCustomerRefund.plus(prior._sum.amount || 0).greaterThan(order.subtotal)) {
         throw ApiError.conflict('مجموع مبلغ استرداد از مبلغ اقلام سفارش بیشتر می‌شود');
       }
 
       const refund = payment.method === 'WALLET'
-        ? await refundWallet(payment.id, totalCustomerRefund, storedKey, actor, 'POST_DELIVERY_REFUND', tx, Number(order.subtotal))
+        ? await refundWallet(payment.id, totalCustomerRefund, storedKey, actor, 'POST_DELIVERY_REFUND', tx, order.subtotal)
         : await refundGateway(payment.id, totalCustomerRefund, storedKey, actor, 'POST_DELIVERY_REFUND', tx);
 
       // Pass 2 — the money movement. The customer refund must be able to
@@ -890,47 +889,39 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
       let anyShortfall = false;
       const storeResults = new Map(); // storeId -> { sellerId, collectedAmount, shortfallAmount, liabilityId }
 
+      // Seller funds still unclaimed by this call. Tracked per seller because
+      // one seller may own several stores and a WALLET refund posts its Journal
+      // only after the loop.
+      const sellerFundsLeft = new Map();
+
       // eslint-disable-next-line no-restricted-syntax
       for (const [storeId, { sellerId, amount }] of storeDebits) {
-        // Fast path — unchanged from before: full atomic conditional debit.
-        // eslint-disable-next-line no-await-in-loop
-        const debited = await tx.wallet.updateMany({
-          where: { userId: sellerId, balance: { gte: amount } },
-          data: { balance: { decrement: amount } },
-        });
-
-        let collected = amount;
-        let shortfall = 0;
-
-        if (debited.count !== 1) {
-          // Wallet can't cover the full clawback — collect whatever it
-          // currently has (never below zero) and track the rest as a
-          // liability. Still a single atomic conditional updateMany (same
-          // compare-and-swap pattern as everywhere else), just against the
-          // wallet's own current balance instead of the full `amount`, so
-          // it can never drive the balance negative even under a
-          // concurrent debit racing this one (a genuine race here aborts
-          // the whole Serializable transaction with P2034, caught below).
+        if (!sellerFundsLeft.has(sellerId)) {
           // eslint-disable-next-line no-await-in-loop
-          const wallet = await tx.wallet.findUnique({ where: { userId: sellerId } });
-          if (!wallet) throw ApiError.internal('کیف پول فروشنده برای استرداد یافت نشد');
+          sellerFundsLeft.set(sellerId, await getSellerAvailableFunds(tx, sellerId));
+        }
+        // eslint-disable-next-line no-await-in-loop
+        const wallet = await tx.wallet.findUnique({ where: { userId: sellerId } });
+        if (!wallet) throw ApiError.internal('کیف پول فروشنده برای استرداد یافت نشد');
 
-          collected = Math.min(Number(wallet.balance), amount);
-          shortfall = amount - collected;
+        // Never more than the seller's own Ledger funds: the rest of the shared
+        // wallet may be this user's customer money.
+        const collected = Prisma.Decimal.max(0, Prisma.Decimal.min(amount, sellerFundsLeft.get(sellerId), wallet.balance));
+        const shortfall = amount.minus(collected);
+        sellerFundsLeft.set(sellerId, sellerFundsLeft.get(sellerId).minus(collected));
 
-          if (collected > 0) {
-            // eslint-disable-next-line no-await-in-loop
-            const partial = await tx.wallet.updateMany({
-              where: { userId: sellerId, balance: { gte: collected } },
-              data: { balance: { decrement: collected } },
-            });
-            if (partial.count !== 1) {
-              throw ApiError.conflict('استرداد دیگری هم‌زمان روی کیف پول این فروشنده در حال انجام است؛ لطفاً دوباره تلاش کنید');
-            }
+        if (collected.greaterThan(0)) {
+          // eslint-disable-next-line no-await-in-loop
+          const debited = await tx.wallet.updateMany({
+            where: { userId: sellerId, balance: { gte: collected } },
+            data: { balance: { decrement: collected } },
+          });
+          if (debited.count !== 1) {
+            throw ApiError.conflict('استرداد دیگری هم‌زمان روی کیف پول این فروشنده در حال انجام است؛ لطفاً دوباره تلاش کنید');
           }
         }
 
-        if (collected > 0) {
+        if (collected.greaterThan(0)) {
           // eslint-disable-next-line no-await-in-loop
           const sellerWallet = await tx.wallet.findUnique({ where: { userId: sellerId } });
           // eslint-disable-next-line no-await-in-loop
@@ -939,7 +930,7 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
               walletId: sellerWallet.id,
               type: 'DEBIT',
               amount: collected,
-              reason: shortfall > 0
+              reason: shortfall.greaterThan(0)
                 ? `استرداد جزئی سفارش ${order.orderNumber} (مابقی به‌عنوان بدهی فروشنده ثبت شد)`
                 : `استرداد سفارش ${order.orderNumber}`,
               refId: storeId,
@@ -947,7 +938,7 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
           });
         }
 
-        if (shortfall > 0) {
+        if (shortfall.greaterThan(0)) {
           anyShortfall = true;
           // eslint-disable-next-line no-await-in-loop
           const liability = await tx.sellerPayoutLiability.create({
@@ -1068,7 +1059,8 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
         });
       }
 
-      return { refund: finalRefund, totalCustomerRefund, itemsRefunded: refundLines.length };
+      // Number only here: it is the API response field.
+      return { refund: finalRefund, totalCustomerRefund: totalCustomerRefund.toNumber(), itemsRefunded: refundLines.length };
     }, { isolationLevel: 'Serializable' });
   } catch (err) {
     // A concurrent request with the SAME key may have committed first:

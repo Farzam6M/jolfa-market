@@ -16,7 +16,7 @@ const paySchema = z.object({
 // actual schema when one is chosen, the rest of the flow (confirmGateway)
 // doesn't need to change.
 const gatewayCallbackSchema = z.object({
-  transactionRef: z.string().min(1),
+  transactionRef: z.string().min(1).max(255),
   success: z.boolean(),
 });
 

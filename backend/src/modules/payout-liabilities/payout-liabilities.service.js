@@ -1,3 +1,4 @@
+const { Prisma } = require('@prisma/client');
 const { prisma } = require('../../config/database');
 const ApiError = require('../../utils/ApiError');
 const { postLiabilityRecovery } = require('../ledger/ledger.service');
@@ -72,9 +73,9 @@ const { postLiabilityRecovery } = require('../ledger/ledger.service');
  * the balance movement without ever inflating the balance.
  */
 async function recoverSellerLiabilities(tx, sellerId, earningAmount, orderItemSettlementId) {
-  const earning = Number(earningAmount) || 0;
-  if (earning <= 0) {
-    return { totalRecovered: 0, remainingSellerEarning: earning };
+  const earning = new Prisma.Decimal(earningAmount || 0);
+  if (earning.lessThanOrEqualTo(0)) {
+    return { totalRecovered: new Prisma.Decimal(0), remainingSellerEarning: earning };
   }
 
   const liabilities = await tx.sellerPayoutLiability.findMany({
@@ -83,11 +84,11 @@ async function recoverSellerLiabilities(tx, sellerId, earningAmount, orderItemSe
   });
 
   let remaining = earning;
-  let totalRecovered = 0;
+  let totalRecovered = new Prisma.Decimal(0);
 
   // eslint-disable-next-line no-restricted-syntax
   for (const candidate of liabilities) {
-    if (remaining <= 0) break;
+    if (remaining.lessThanOrEqualTo(0)) break;
     let liability = candidate;
 
     // A GATEWAY refund has no PLATFORM_RECEIVABLE until it is confirmed, so
@@ -103,11 +104,11 @@ async function recoverSellerLiabilities(tx, sellerId, earningAmount, orderItemSe
       if (!liability || liability.status !== 'OUTSTANDING') continue; // eslint-disable-line no-continue
     }
 
-    const liabilityRemaining = Number(liability.amount);
-    if (liabilityRemaining <= 0) continue; // defensive: shouldn't exist on an OUTSTANDING row
+    const liabilityRemaining = new Prisma.Decimal(liability.amount);
+    if (liabilityRemaining.lessThanOrEqualTo(0)) continue; // defensive: shouldn't exist on an OUTSTANDING row
 
-    const recoverable = Math.min(remaining, liabilityRemaining);
-    const fullyRecovered = recoverable >= liabilityRemaining;
+    const recoverable = Prisma.Decimal.min(remaining, liabilityRemaining);
+    const fullyRecovered = recoverable.greaterThanOrEqualTo(liabilityRemaining);
 
     // eslint-disable-next-line no-await-in-loop
     const claimed = await tx.sellerPayoutLiability.updateMany({
@@ -168,8 +169,8 @@ async function recoverSellerLiabilities(tx, sellerId, earningAmount, orderItemSe
       receivableBacked: liability.ledgerReceivableEntryId != null,
     });
 
-    remaining -= recoverable;
-    totalRecovered += recoverable;
+    remaining = remaining.minus(recoverable);
+    totalRecovered = totalRecovered.plus(recoverable);
   }
 
   return { totalRecovered, remainingSellerEarning: remaining };
@@ -188,7 +189,7 @@ async function getOutstandingLiabilityTotal(tx, sellerId) {
     where: { sellerId, status: 'OUTSTANDING' },
     _sum: { amount: true },
   });
-  return Number(aggregate._sum.amount || 0);
+  return new Prisma.Decimal(aggregate._sum.amount || 0);
 }
 
 /**

@@ -180,6 +180,18 @@ to (see the warning banner at the top of `.env.example` for detail):
   ```bash
   node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
   ```
+  `GATEWAY_CALLBACK_SECRET` is the exception until a real payment gateway is
+  integrated: leave it empty in production so that every callback is rejected.
+- No payment gateway is integrated: starting a `GATEWAY` payment returns 503, and
+  a signed callback changes no payment, order or Ledger record. See
+  `src/modules/payments/gateway.provider.js`.
+- Payouts are limited to the seller's `SELLER_WALLET` Ledger funds. Balances from
+  before the Ledger cannot be withdrawn until their opening balance is posted
+  (`scripts/P2_5_OPENING_BALANCE.md`).
+- Wallet/Ledger check (read-only, safe to schedule): `node scripts/reconcile-wallets.js`
+  from `backend/`. Exit code 1 means findings to investigate; nothing is repaired.
+- Refunds still owed through the gateway: `GET /api/v1/admin/payment-refunds`
+  (`?status=REQUESTED|PROCESSED|FAILED`, permission `orders:refund`).
 - `NODE_ENV=production` — enables Winston's rotating file logs (see §7) and
   suppresses stack traces in error responses.
 

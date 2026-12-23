@@ -84,11 +84,6 @@ const { Prisma } = require('@prisma/client');
 const ApiError = require('../../utils/ApiError');
 const { LEDGER_CURRENCY, PLATFORM_LEDGER_OWNER_ID, EVENT_ACCOUNT_MAP } = require('./ledger.constants');
 
-// Prisma's generated unique-constraint name for Journal's compound unique
-// index, per the 20260811000000_ledger_foundation migration:
-//   CREATE UNIQUE INDEX "journals_eventType_eventId_key" ...
-const JOURNAL_EVENT_UNIQUE_CONSTRAINT = 'journals_eventType_eventId_key';
-
 /**
  * Look up an Account by (ownerType, ownerId, currency); create it if it
  * does not exist yet. Never opens its own transaction — `tx` must already
@@ -96,16 +91,8 @@ const JOURNAL_EVENT_UNIQUE_CONSTRAINT = 'journals_eventType_eventId_key';
  * lookup/create is atomic with whatever else the caller is doing in the
  * same transaction.
  *
- * Duplicate-create races are handled the same way as every other
- * findFirst-then-create flow in this codebase (payouts.service.js#
- * createPayout, products.service.js#findOrCreateProduct): the DB's
- * @@unique([ownerType, ownerId, currency]) constraint is the real guard,
- * not the pre-create read. If two concurrent callers both miss the initial
- * lookup and both attempt to create, the loser's create throws P2002 for
- * ledger_accounts_ownerType_ownerId_currency_key; that is caught here and
- * turned into a re-fetch of the winner's row, so this never returns two
- * different Account rows for the same (ownerType, ownerId, currency) and
- * never throws for a race it can resolve itself.
+ * Duplicate-create races: the @@unique([ownerType, ownerId, currency])
+ * constraint is the guard; the insert skips on conflict and the row is read.
  *
  * @param {import('@prisma/client').Prisma.TransactionClient} tx
  * @param {string} ownerType - a LedgerAccountOwnerType value
@@ -123,19 +110,16 @@ async function getOrCreateAccount(tx, ownerType, ownerId, currency = LEDGER_CURR
   });
   if (existing) return existing;
 
-  try {
-    return await tx.account.create({
-      data: { ownerType, ownerId, currency },
-    });
-  } catch (err) {
-    if (err.code === 'P2002' && err.meta?.target?.includes?.('ledger_accounts_ownerType_ownerId_currency_key')) {
-      const winner = await tx.account.findUnique({
-        where: { ownerType_ownerId_currency: { ownerType, ownerId, currency } },
-      });
-      if (winner) return winner;
-    }
-    throw err;
-  }
+  // INSERT ... ON CONFLICT DO NOTHING: a lost race raises no error, so the
+  // transaction stays usable. A caught P2002 would leave it aborted in
+  // PostgreSQL. Under Serializable, a conflict with a row outside the snapshot
+  // surfaces as P2034 and the whole transaction rolls back.
+  await tx.account.createMany({ data: [{ ownerType, ownerId, currency }], skipDuplicates: true });
+  const account = await tx.account.findUnique({
+    where: { ownerType_ownerId_currency: { ownerType, ownerId, currency } },
+  });
+  if (!account) throw ApiError.internal('getOrCreateAccount could not read the account after insert');
+  return account;
 }
 
 /**
@@ -163,11 +147,9 @@ function sumByDirection(legs, direction) {
  *   1. Pre-check for an existing Journal by (eventType, eventId); if
  *      found, return it as an idempotent replay — no new rows, and no
  *      balance re-application (see below).
- *   2. Otherwise attempt to create the Journal + its LedgerEntry rows.
- *   3. If a concurrent caller wins the race, this Journal.create throws
- *      P2002 for journals_eventType_eventId_key; that specific conflict is
- *      caught, the winning Journal is re-fetched and returned, and no
- *      duplicate entries or balance updates happen on this side.
+ *   2. Otherwise insert the Journal, skipping on conflict.
+ *   3. If a concurrent caller won, return its Journal as a replay, with no
+ *      new entries or balance updates.
  *
  * Balance requirement: SUM(DEBIT legs) must equal SUM(CREDIT legs),
  * computed with Prisma.Decimal (never Number/parseFloat). An unbalanced
@@ -242,66 +224,59 @@ async function postJournal(tx, {
     );
   }
 
-  try {
-    const journal = await tx.journal.create({
+  // Same abort-safe insert as getOrCreateAccount: if a concurrent caller owns
+  // (eventType, eventId), nothing is inserted and nothing raises.
+  const inserted = await tx.journal.createMany({
+    data: [{
+      eventType,
+      eventId,
+      actorId,
+      currency,
+      ...(createdAt ? { createdAt } : {}),
+    }],
+    skipDuplicates: true,
+  });
+  const journal = await tx.journal.findUnique({
+    where: { eventType_eventId: { eventType, eventId } },
+  });
+  if (!journal) throw ApiError.internal(`postJournal could not read journal ${eventType}/${eventId} after insert`);
+  if (inserted.count === 0) {
+    const entries = await tx.ledgerEntry.findMany({ where: { journalId: journal.id } });
+    return { journal, entries, idempotentReplay: true };
+  }
+
+  const entries = [];
+  // Sequential, not Promise.all: keeps insert order deterministic and
+  // avoids opening more concurrent statements than necessary on the
+  // single transaction client, matching the sequential-await style
+  // already used inside transactions elsewhere in this codebase
+  // (payouts.service.js#createPayout).
+  for (const leg of legs) {
+    // eslint-disable-next-line no-await-in-loop
+    const entry = await tx.ledgerEntry.create({
       data: {
-        eventType,
-        eventId,
-        actorId,
+        journalId: journal.id,
+        accountId: leg.accountId,
+        direction: leg.direction,
+        amount: leg.amount,
         currency,
-        ...(createdAt ? { createdAt } : {}),
       },
     });
-    const entries = [];
-    // Sequential, not Promise.all: keeps insert order deterministic and
-    // avoids opening more concurrent statements than necessary on the
-    // single transaction client, matching the sequential-await style
-    // already used inside transactions elsewhere in this codebase
-    // (payouts.service.js#createPayout).
-    for (const leg of legs) {
-      // eslint-disable-next-line no-await-in-loop
-      const entry = await tx.ledgerEntry.create({
-        data: {
-          journalId: journal.id,
-          accountId: leg.accountId,
-          direction: leg.direction,
-          amount: leg.amount,
-          currency,
-        },
-      });
-      entries.push(entry);
-      // Keep Account.balance (SUM(CREDIT) - SUM(DEBIT)) in sync with this
-      // leg, atomically, in the same transaction — see the function-level
-      // comment above. CREDIT increments, DEBIT decrements.
-      // eslint-disable-next-line no-await-in-loop
-      await tx.account.update({
-        where: { id: leg.accountId },
-        data: {
-          balance: leg.direction === 'CREDIT'
-            ? { increment: leg.amount }
-            : { decrement: leg.amount },
-        },
-      });
-    }
-    return { journal, entries, idempotentReplay: false };
-  } catch (err) {
-    if (err.code === 'P2002' && err.meta?.target?.includes?.(JOURNAL_EVENT_UNIQUE_CONSTRAINT)) {
-      // Lost the create race to a concurrent request for the same
-      // (eventType, eventId) — same pattern as payouts.service.js#
-      // createPayout's idempotencyKey handling. This transaction never
-      // reached the point of creating any LedgerEntry that could survive
-      // (the Journal.create itself is what threw), so nothing is
-      // committed on this side; hand back the winner's row instead.
-      const winner = await tx.journal.findUnique({
-        where: { eventType_eventId: { eventType, eventId } },
-      });
-      if (winner) {
-        const entries = await tx.ledgerEntry.findMany({ where: { journalId: winner.id } });
-        return { journal: winner, entries, idempotentReplay: true };
-      }
-    }
-    throw err;
+    entries.push(entry);
+    // Keep Account.balance (SUM(CREDIT) - SUM(DEBIT)) in sync with this
+    // leg, atomically, in the same transaction — see the function-level
+    // comment above. CREDIT increments, DEBIT decrements.
+    // eslint-disable-next-line no-await-in-loop
+    await tx.account.update({
+      where: { id: leg.accountId },
+      data: {
+        balance: leg.direction === 'CREDIT'
+          ? { increment: leg.amount }
+          : { decrement: leg.amount },
+      },
+    });
   }
+  return { journal, entries, idempotentReplay: false };
 }
 
 /**

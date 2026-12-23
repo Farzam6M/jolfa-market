@@ -1,10 +1,13 @@
 const crypto = require('crypto');
+const { Prisma } = require('@prisma/client');
 const { prisma } = require('../../config/database');
 const ApiError = require('../../utils/ApiError');
+const logger = require('../../utils/logger');
 const { pushNotification } = require('../notifications/notifications.service');
 const { logAdminActivity } = require('../admin/admin.service');
 const { getOutstandingLiabilityTotal } = require('../payout-liabilities/payout-liabilities.service');
 const { postPayoutReserve, postPayoutRelease, postPayoutProcessed } = require('../ledger/ledger.service');
+const { getSellerAvailableFunds } = require('../ledger/seller-funds');
 
 // Persian labels for PayoutStatus, mirroring orders.service.js's
 // STATUS_LABELS convention — used only to render the invalid-transition
@@ -155,8 +158,16 @@ async function createPayout(sellerId, payload, actor) {
         // amount) — see function-level comment above. When
         // outstandingLiabilityTotal is 0 this is exactly the pre-Phase-6
         // check, unchanged.
+        const required = new Prisma.Decimal(payload.amount).plus(outstandingLiabilityTotal);
+
+        // Wallet.balance also holds customer money, so the SELLER_WALLET
+        // Ledger funds must cover the withdrawal on their own.
+        if ((await getSellerAvailableFunds(tx, sellerId)).lessThan(required)) {
+          throw ApiError.badRequest('موجودی کیف پول برای برداشت کافی نیست');
+        }
+
         const debited = await tx.wallet.updateMany({
-          where: { userId: sellerId, balance: { gte: Number(payload.amount) + outstandingLiabilityTotal } },
+          where: { userId: sellerId, balance: { gte: required } },
           data: { balance: { decrement: payload.amount } },
         });
         if (debited.count !== 1) {
@@ -286,12 +297,23 @@ async function releaseReservation(tx, payoutRequest, reason) {
   // since they both call this one function — no duplicate Ledger call in
   // either caller. eventId = the SAME PayoutRequest.id used at reserve
   // time (see ledger.service.js#postPayoutRelease's own doc).
-  await postPayoutRelease(tx, {
-    eventId: payoutRequest.id,
-    actorId: null,
-    sellerId: payoutRequest.sellerId,
-    amount: payoutRequest.amount,
+  // A payout that was never reserved in the Ledger (older than the Ledger) has
+  // nothing to release there: posting would create SELLER_WALLET funds that no
+  // Journal ever took out. The wallet credit stands and reconciliation reports
+  // the difference.
+  const reserve = await tx.journal.findUnique({
+    where: { eventType_eventId: { eventType: 'PAYOUT_RESERVE', eventId: payoutRequest.id } },
   });
+  if (reserve) {
+    await postPayoutRelease(tx, {
+      eventId: payoutRequest.id,
+      actorId: null,
+      sellerId: payoutRequest.sellerId,
+      amount: payoutRequest.amount,
+    });
+  } else {
+    logger.warn(`Payout ${payoutRequest.id} has no PAYOUT_RESERVE journal; released without a Ledger posting`);
+  }
 
   const wallet = await tx.wallet.findUnique({ where: { userId: payoutRequest.sellerId } });
   await tx.walletTransaction.create({
@@ -320,10 +342,30 @@ async function releaseReservation(tx, payoutRequest, reason) {
  * instead of the old silent 200 no-op.
  */
 async function approvePayout(id, actor) {
-  const claimed = await prisma.payoutRequest.updateMany({
-    where: { id, status: 'REQUESTED' },
-    data: { status: 'APPROVED', approvedById: actor.id, approvedAt: new Date() },
-  });
+  let claimed;
+  try {
+    claimed = await prisma.$transaction(async (tx) => {
+      // A request reserved before the seller-funds check existed may rest on
+      // customer money: approve only if it was reserved in the Ledger and the
+      // seller account is not overdrawn. Otherwise it stays REQUESTED.
+      const pending = await tx.payoutRequest.findUnique({ where: { id } });
+      if (pending?.status === 'REQUESTED') {
+        const reserve = await tx.journal.findUnique({
+          where: { eventType_eventId: { eventType: 'PAYOUT_RESERVE', eventId: id } },
+        });
+        if (!reserve || (await getSellerAvailableFunds(tx, pending.sellerId)).lessThan(0)) {
+          throw ApiError.conflict('منشأ وجه این درخواست برداشت قابل تأیید نیست؛ نیاز به بررسی دستی دارد');
+        }
+      }
+      return tx.payoutRequest.updateMany({
+        where: { id, status: 'REQUESTED' },
+        data: { status: 'APPROVED', approvedById: actor.id, approvedAt: new Date() },
+      });
+    }, { isolationLevel: 'Serializable' });
+  } catch (err) {
+    if (err.code === 'P2034') throw ApiError.conflict('درخواست دیگری هم‌زمان در حال انجام است؛ لطفاً دوباره تلاش کنید');
+    throw err;
+  }
 
   const payoutRequest = await prisma.payoutRequest.findUnique({ where: { id } });
   if (!payoutRequest) throw ApiError.notFound('درخواست برداشت یافت نشد');

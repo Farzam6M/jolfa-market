@@ -14,4 +14,12 @@ const retryBodySchema = z.object({
   idempotencyKey: z.string().uuid('کلید idempotency نامعتبر است'),
 });
 
-module.exports = { idParamSchema, rejectBodySchema, retryBodySchema };
+const listQuerySchema = z.object({
+  status: z.enum(['REQUESTED', 'PROCESSED', 'FAILED']).default('REQUESTED'),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+module.exports = {
+  idParamSchema, rejectBodySchema, retryBodySchema, listQuerySchema,
+};

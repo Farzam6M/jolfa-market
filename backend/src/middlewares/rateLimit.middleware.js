@@ -1,12 +1,36 @@
 const rateLimit = require('express-rate-limit');
 const env = require('../config/env');
 
+const GATEWAY_CALLBACK_PATH = '/payments/gateway/callback';
+
 /** General API limiter — applied globally. */
 const apiLimiter = rateLimit({
   windowMs: env.rateLimit.windowMs,
   max: env.rateLimit.max,
   standardHeaders: true,
   legacyHeaders: false,
+  // The gateway sends callbacks from few IPs, so the shared per-IP budget could
+  // reject real payment results. That route has gatewayCallbackLimiter instead.
+  // req.path is relative to env.apiPrefix, where this limiter is mounted.
+  skip: (req) => req.method === 'POST' && req.path === GATEWAY_CALLBACK_PATH,
+  message: { success: false, message: 'تعداد درخواست‌ها بیش از حد مجاز است، کمی بعد تلاش کنید' },
+});
+
+/**
+ * Limiter for POST /payments/gateway/callback. Only requests rejected as
+ * malformed or unauthenticated (400/401), or because no usable secret is
+ * configured, stay counted. Forgery attempts are throttled while genuine
+ * deliveries and retries after server errors are not. A request is counted
+ * while in flight, hence the generous max.
+ */
+const gatewayCallbackLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  requestWasSuccessful: (req, res) => res.statusCode !== 400 && res.statusCode !== 401
+    && !res.locals.gatewayNotConfigured,
   message: { success: false, message: 'تعداد درخواست‌ها بیش از حد مجاز است، کمی بعد تلاش کنید' },
 });
 
@@ -44,4 +68,6 @@ const otpLimiter = rateLimit({
   message: { success: false, message: 'تعداد درخواست‌های کد تایید بیش از حد مجاز است، کمی بعد تلاش کنید' },
 });
 
-module.exports = { apiLimiter, authLimiter, otpLimiter };
+module.exports = {
+  apiLimiter, authLimiter, otpLimiter, gatewayCallbackLimiter,
+};

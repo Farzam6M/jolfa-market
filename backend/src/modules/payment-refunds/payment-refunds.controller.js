@@ -19,4 +19,8 @@ const retry = asyncHandler(async (req, res) => res.json(
   new ApiResponse(await ordersService.retryRejectedRefund(req.params.id, req.body.idempotencyKey, req.user), 'درخواست مجدد استرداد ثبت شد'),
 ));
 
-module.exports = { markProcessed, reject, retry };
+const list = asyncHandler(async (req, res) => res.json(new ApiResponse(await paymentsService.listRefunds(req.query))));
+
+module.exports = {
+  markProcessed, reject, retry, list,
+};

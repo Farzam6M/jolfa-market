@@ -1,0 +1,339 @@
+/**
+ * Wallet / Ledger reconciliation — READ-ONLY. Reports, never repairs.
+ *
+ * Run from backend/:  node scripts/reconcile-wallets.js
+ * Prints JSON. Exit code: 0 no findings, 1 findings, 2 the check itself failed.
+ *
+ * CUSTOMER_WALLET and SELLER_WALLET are reconciled separately; their balances
+ * are never added together. The schema has one Wallet per user, so each
+ * WalletTransaction row is attributed to a side by the record its refId points
+ * to, and compared only with that side's Ledger account. Wallet.balance is only
+ * compared with the wallet's own history.
+ *
+ * A REQUESTED gateway refund of delivered items has already debited the seller
+ * wallet but posts its Journal on confirmation; it is added back to the seller
+ * history before comparing.
+ *
+ * `findings` need action. `info` is context: records older than the first live
+ * Journal, legacy refunds without an origin, and gateway payments recorded
+ * without provider verification.
+ *
+ * Loads whole tables into memory: meant for the current data volume.
+ */
+
+const { Prisma } = require('@prisma/client');
+const { prisma } = require('../src/config/database');
+
+const CUSTOMER = 'CUSTOMER_WALLET';
+const SELLER = 'SELLER_WALLET';
+
+const D = (value) => new Prisma.Decimal(value || 0);
+const byId = (rows) => new Map(rows.map((row) => [row.id, row]));
+const signed = (direction, amount) => (direction === 'CREDIT' ? D(amount) : D(amount).negated());
+
+function addTo(map, key, amount) {
+  map.set(key, (map.get(key) || D(0)).plus(amount));
+}
+
+async function reconcile(tx) {
+  const wallets = await tx.wallet.findMany({ select: { id: true, userId: true, balance: true } });
+  const history = await tx.walletTransaction.findMany();
+  const accounts = await tx.account.findMany();
+  const journals = await tx.journal.findMany({ include: { entries: true } });
+  const orders = byId(await tx.order.findMany({ select: { id: true, userId: true } }));
+  const payments = byId(await tx.payment.findMany());
+  const refunds = byId(await tx.paymentRefund.findMany({ include: { reversals: true, liabilities: true } }));
+  const settlements = byId(await tx.orderItemSettlement.findMany());
+  const stores = byId(await tx.store.findMany({ select: { id: true, sellerId: true } }));
+  const liabilities = byId(await tx.sellerPayoutLiability.findMany());
+  const payouts = byId(await tx.payoutRequest.findMany());
+
+  const findings = [];
+  const info = [];
+  const report = (list, type, details) => list.push({ type, ...details });
+
+  const accountById = byId(accounts);
+  const journalByKey = new Map(journals.map((j) => [`${j.eventType}:${j.eventId}`, j]));
+  const journal = (eventType, eventId) => journalByKey.get(`${eventType}:${eventId}`);
+  const liveTimes = journals.filter((j) => j.eventType !== 'OPENING_BALANCE').map((j) => j.createdAt);
+  const ledgerStart = liveTimes.reduce((min, t) => (!min || t < min ? t : min), null);
+
+  /** Missing records older than the first live Journal are historical. */
+  const missing = (createdAt, type, details) => {
+    report(ledgerStart && createdAt < ledgerStart ? info : findings, type, details);
+  };
+
+  /** Net CREDIT - DEBIT of a Journal's legs on one account type (and owner). */
+  const legs = (j, ownerType, ownerId) => j.entries.reduce((sum, e) => {
+    const account = accountById.get(e.accountId);
+    if (account.ownerType !== ownerType || (ownerId && account.ownerId !== ownerId)) return sum;
+    return sum.plus(signed(e.direction, e.amount));
+  }, D(0));
+
+  /** Checks that one expected movement exists, on the right account, for the right amount. */
+  const expectLeg = (createdAt, eventType, eventId, ownerType, ownerId, expected) => {
+    const j = journal(eventType, eventId);
+    if (!j) {
+      missing(createdAt, 'MISSING_JOURNAL', { eventType, eventId });
+      return;
+    }
+    const actual = legs(j, ownerType, ownerId);
+    if (!actual.equals(expected)) {
+      report(findings, 'JOURNAL_MISMATCH', {
+        eventType, eventId, ownerType, ownerId, expected: D(expected).toString(), actual: actual.toString(),
+      });
+    }
+  };
+
+  // ── Journals: balance, completeness and source record ──────────────────
+  const entryNet = new Map(); // accountId -> CREDIT - DEBIT
+  journals.forEach((j) => {
+    const net = j.entries.reduce((sum, e) => sum.plus(signed(e.direction, e.amount)), D(0));
+    j.entries.forEach((e) => addTo(entryNet, e.accountId, signed(e.direction, e.amount)));
+    if (j.entries.length < 2 || !net.isZero() || j.entries.some((e) => e.currency !== j.currency)) {
+      report(findings, 'UNBALANCED_OR_INCOMPLETE_JOURNAL', { journalId: j.id, eventType: j.eventType });
+    }
+
+    const id = j.eventId;
+    let hasSource = false;
+    switch (j.eventType) {
+      case 'PAYMENT_CONFIRMED': hasSource = ['SUCCESS', 'REFUNDED'].includes(payments.get(id)?.status); break;
+      case 'PAYMENT_REVERSED': hasSource = [...refunds.values()].some((r) => r.paymentId === id && r.status === 'PROCESSED' && r.origin !== 'POST_DELIVERY_REFUND'); break;
+      case 'SETTLEMENT': hasSource = settlements.has(id); break;
+      case 'REFUND': hasSource = refunds.get(id)?.status === 'PROCESSED'; break;
+      case 'PAYOUT_RESERVE': hasSource = payouts.has(id); break;
+      case 'PAYOUT_RELEASE': hasSource = ['REJECTED', 'FAILED'].includes(payouts.get(id)?.status); break;
+      case 'PAYOUT_PROCESSED': hasSource = payouts.get(id)?.status === 'PROCESSED'; break;
+      case 'LIABILITY_RECOVERY': {
+        const [settlementId, liabilityId] = id.split(':');
+        hasSource = settlements.has(settlementId) && liabilities.has(liabilityId);
+        break;
+      }
+      case 'OPENING_BALANCE': hasSource = accountById.has(id.replace('OPENING_BALANCE:', '')); break;
+      default: hasSource = false;
+    }
+    if (!hasSource) report(findings, 'ORPHANED_JOURNAL', { journalId: j.id, eventType: j.eventType, eventId: id });
+  });
+
+  // ── Source records: the Journal each one requires ──────────────────────
+  payments.forEach((p) => {
+    if (!['SUCCESS', 'REFUNDED'].includes(p.status) || !['WALLET', 'GATEWAY'].includes(p.method)) return;
+    if (p.method === 'WALLET') {
+      expectLeg(p.createdAt, 'PAYMENT_CONFIRMED', p.id, CUSTOMER, orders.get(p.orderId)?.userId, D(p.amount).negated());
+    } else {
+      expectLeg(p.createdAt, 'PAYMENT_CONFIRMED', p.id, 'PAYMENT_GATEWAY_CLEARING', null, D(p.amount).negated());
+      report(info, 'GATEWAY_CAPTURE_NOT_PROVIDER_VERIFIED', { paymentId: p.id });
+    }
+  });
+
+  settlements.forEach((s) => {
+    const sellerId = stores.get(s.storeId)?.sellerId;
+    if (!sellerId) {
+      report(findings, 'INCOMPLETE_RELATION', { settlementId: s.id });
+      return;
+    }
+    expectLeg(s.settledAt, 'SETTLEMENT', s.id, SELLER, sellerId, D(s.sellerEarning));
+  });
+
+  refunds.forEach((r) => {
+    if (r.status !== 'PROCESSED') return;
+    const payment = payments.get(r.paymentId);
+    const userId = orders.get(r.orderId)?.userId;
+    if (!payment || !userId) {
+      report(findings, 'INCOMPLETE_RELATION', { refundId: r.id });
+      return;
+    }
+    const toWallet = payment.method === 'WALLET';
+    const ownerType = toWallet ? CUSTOMER : 'PAYMENT_GATEWAY_CLEARING';
+    const ownerId = toWallet ? userId : null;
+    const at = r.processedAt || r.createdAt;
+
+    if (!r.origin) {
+      const posted = journal('REFUND', r.id) || journal('PAYMENT_REVERSED', r.paymentId);
+      if (!posted) report(info, 'LEGACY_REFUND_UNVERIFIABLE', { refundId: r.id });
+      return;
+    }
+    if (r.ledgerStatus !== 'POSTED') report(findings, 'PROCESSED_REFUND_NOT_MARKED_POSTED', { refundId: r.id });
+    if (r.origin === 'PRE_DELIVERY_CANCELLATION') {
+      expectLeg(at, 'PAYMENT_REVERSED', r.paymentId, ownerType, ownerId, D(r.amount));
+      return;
+    }
+    expectLeg(at, 'REFUND', r.id, ownerType, ownerId, D(r.amount));
+
+    // Seller side: what was actually taken from each seller.
+    const collected = new Map();
+    r.reversals.forEach((reversal) => {
+      const storeId = settlements.get(reversal.settlementId)?.storeId;
+      const sellerId = stores.get(storeId)?.sellerId;
+      if (!sellerId) report(findings, 'INCOMPLETE_RELATION', { reversalId: reversal.id });
+      else addTo(collected, sellerId, reversal.refundedSellerEarning);
+    });
+    r.liabilities.forEach((l) => addTo(collected, l.sellerId, D(l.originalAmount ?? l.amount).negated()));
+    if (journal('REFUND', r.id)) {
+      collected.forEach((amount, sellerId) => expectLeg(at, 'REFUND', r.id, SELLER, sellerId, amount.negated()));
+    }
+  });
+
+  payouts.forEach((p) => {
+    const amount = D(p.amount);
+    expectLeg(p.createdAt, 'PAYOUT_RESERVE', p.id, SELLER, p.sellerId, amount.negated());
+    // Without a reservation there is correctly no release to expect.
+    if (['REJECTED', 'FAILED'].includes(p.status) && journal('PAYOUT_RESERVE', p.id)) expectLeg(p.updatedAt, 'PAYOUT_RELEASE', p.id, SELLER, p.sellerId, amount);
+    if (p.status === 'PROCESSED') expectLeg(p.updatedAt, 'PAYOUT_PROCESSED', p.id, 'PAYOUT_CLEARING', null, amount.negated());
+  });
+
+  // Each recovery recorded in wallet history must be in the Ledger in full.
+  const recoveredHistory = new Map();
+  history.filter((t) => t.type === 'DEBIT' && liabilities.has(t.refId)).forEach((t) => addTo(recoveredHistory, t.refId, t.amount));
+  const recoveredLedger = new Map();
+  journals.filter((j) => j.eventType === 'LIABILITY_RECOVERY').forEach((j) => {
+    const liability = liabilities.get(j.eventId.split(':')[1]);
+    if (liability) addTo(recoveredLedger, liability.id, legs(j, SELLER, liability.sellerId).negated());
+  });
+  new Set([...recoveredHistory.keys(), ...recoveredLedger.keys()]).forEach((liabilityId) => {
+    const inHistory = recoveredHistory.get(liabilityId) || D(0);
+    const inLedger = recoveredLedger.get(liabilityId) || D(0);
+    if (!inHistory.equals(inLedger)) {
+      report(findings, 'LIABILITY_RECOVERY_MISMATCH', { liabilityId, history: inHistory.toString(), ledger: inLedger.toString() });
+    }
+  });
+
+  // ── Wallet history, attributed to one side ─────────────────────────────
+  /** { side, userId } for a history row, or null if it cannot be proven. */
+  const attribute = (row) => {
+    const ref = row.refId;
+    const credit = row.type === 'CREDIT';
+    if (orders.has(ref) && !credit) return { side: CUSTOMER, userId: orders.get(ref).userId };
+    if (payments.has(ref) && credit) return { side: CUSTOMER, userId: orders.get(payments.get(ref).orderId)?.userId };
+    const settled = settlementByItem.get(ref);
+    if (settled && credit) return { side: SELLER, userId: stores.get(settled.storeId)?.sellerId };
+    if (stores.has(ref)) return { side: SELLER, userId: stores.get(ref).sellerId };
+    if (payouts.has(ref)) return { side: SELLER, userId: payouts.get(ref).sellerId };
+    if (liabilities.has(ref) && !credit) return { side: SELLER, userId: liabilities.get(ref).sellerId };
+    return null;
+  };
+
+  const walletById = byId(wallets);
+  const settlementByItem = new Map([...settlements.values()].map((s) => [s.orderItemId, s]));
+  const walletNet = new Map(); // walletId -> all history
+  const sideRows = new Map(); // `${side}:${userId}` -> rows
+  const seen = new Map(); // one-off movements, to catch duplicates
+  history.forEach((row) => {
+    const amount = signed(row.type, row.amount);
+    addTo(walletNet, row.walletId, amount);
+    const owner = attribute(row);
+    if (!owner || owner.userId !== walletById.get(row.walletId)?.userId) {
+      report(findings, 'UNATTRIBUTABLE_WALLET_TRANSACTION', { walletTransactionId: row.id, refId: row.refId });
+      return;
+    }
+    const key = `${owner.side}:${owner.userId}`;
+    if (!sideRows.has(key)) sideRows.set(key, []);
+    sideRows.get(key).push(row);
+
+    // Order debits, settlement credits and payout reserve/release happen once.
+    const once = orders.has(row.refId) || payouts.has(row.refId)
+      || (owner.side === SELLER && row.type === 'CREDIT' && !stores.has(row.refId));
+    if (once) {
+      const id = `${row.walletId}:${row.type}:${row.refId}`;
+      if (seen.has(id)) report(findings, 'DUPLICATE_WALLET_TRANSACTION', { walletTransactionIds: [seen.get(id), row.id] });
+      else seen.set(id, row.id);
+    }
+  });
+
+  // An opening balance replaces this wallet's history up to its cutover.
+  wallets.forEach((w) => {
+    const openings = accounts
+      .filter((a) => a.ownerId === w.userId && (a.ownerType === CUSTOMER || a.ownerType === SELLER))
+      .map((a) => ({ account: a, journal: journal('OPENING_BALANCE', `OPENING_BALANCE:${a.id}`) }))
+      .filter((o) => o.journal);
+    let total = walletNet.get(w.id) || D(0);
+    if (openings.length > 1) report(findings, 'MULTIPLE_OPENING_BALANCES', { userId: w.userId });
+    if (openings.length === 1) {
+      const [{ account, journal: opening }] = openings;
+      total = history.filter((t) => t.walletId === w.id && t.createdAt > opening.createdAt)
+        .reduce((sum, t) => sum.plus(signed(t.type, t.amount)), legs(opening, account.ownerType, w.userId));
+    }
+    if (!D(w.balance).equals(total)) {
+      report(findings, 'WALLET_BALANCE_NOT_EXPLAINED_BY_HISTORY', {
+        userId: w.userId, balance: D(w.balance).toString(), history: total.toString(),
+      });
+    }
+  });
+
+  // Amounts debited from seller wallets that are not journalled yet.
+  const pending = []; // { sellerId, amount, createdAt }
+  refunds.forEach((r) => {
+    if (r.status !== 'REQUESTED' || r.origin !== 'POST_DELIVERY_REFUND') return;
+    r.reversals.forEach((reversal) => {
+      const sellerId = stores.get(settlements.get(reversal.settlementId)?.storeId)?.sellerId;
+      if (sellerId) pending.push({ sellerId, amount: D(reversal.refundedSellerEarning), createdAt: r.createdAt });
+      else report(findings, 'INCOMPLETE_RELATION', { reversalId: reversal.id });
+    });
+    r.liabilities.forEach((l) => pending.push({
+      sellerId: l.sellerId, amount: D(l.originalAmount ?? l.amount).negated(), createdAt: r.createdAt,
+    }));
+  });
+
+  // ── Each wallet account on its own ─────────────────────────────────────
+  const sideKeys = new Set(sideRows.keys());
+  accounts.forEach((a) => {
+    const fromEntries = entryNet.get(a.id) || D(0);
+    if (!D(a.balance).equals(fromEntries)) {
+      report(findings, 'ACCOUNT_CACHE_DRIFT', { accountId: a.id, cached: D(a.balance).toString(), fromEntries: fromEntries.toString() });
+    }
+    if (a.ownerType === CUSTOMER || a.ownerType === SELLER) {
+      sideKeys.add(`${a.ownerType}:${a.ownerId}`);
+      if (D(a.balance).lessThan(0)) {
+        report(findings, 'NEGATIVE_WALLET_ACCOUNT', { ownerType: a.ownerType, userId: a.ownerId, balance: D(a.balance).toString() });
+      }
+    }
+  });
+
+  const walletAccounts = new Map(accounts.map((a) => [`${a.ownerType}:${a.ownerId}`, a]));
+  sideKeys.forEach((key) => {
+    const [side, userId] = key.split(':');
+    const account = walletAccounts.get(key);
+    const opening = account && journal('OPENING_BALANCE', `OPENING_BALANCE:${account.id}`);
+    // The opening balance stands for all history up to the cutover.
+    const after = (at) => !opening || at > opening.createdAt;
+    let expected = opening ? legs(opening, side, userId) : D(0);
+    (sideRows.get(key) || []).filter((row) => after(row.createdAt))
+      .forEach((row) => { expected = expected.plus(signed(row.type, row.amount)); });
+    if (side === SELLER) {
+      pending.filter((p) => p.sellerId === userId && after(p.createdAt))
+        .forEach((p) => { expected = expected.plus(p.amount); });
+    }
+    const ledger = account ? D(account.balance) : D(0);
+    if (!ledger.equals(expected)) {
+      report(findings, 'WALLET_ACCOUNT_DRIFT', {
+        ownerType: side, userId, ledger: ledger.toString(), fromHistory: expected.toString(),
+      });
+    }
+  });
+
+  return { findings, info };
+}
+
+async function main() {
+  const { findings, info } = await prisma.$transaction(async (tx) => {
+    // The database itself rejects any write from here on.
+    await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY');
+    return reconcile(tx);
+    // One snapshot for every query, so money moving meanwhile is not drift.
+  }, { isolationLevel: 'RepeatableRead', timeout: 120000 });
+
+  const clean = findings.length === 0;
+  process.stdout.write(`${JSON.stringify({ generatedAt: new Date().toISOString(), clean, findings, info }, null, 2)}\n`);
+  process.exitCode = clean ? 0 : 1;
+}
+
+if (require.main === module) {
+  main()
+    .catch((err) => {
+      process.stderr.write(`Reconciliation failed: ${err.message}\n`);
+      process.exitCode = 2;
+    })
+    .finally(() => prisma.$disconnect());
+}
+
+module.exports = { reconcile };

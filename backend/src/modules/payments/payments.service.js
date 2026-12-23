@@ -5,9 +5,24 @@ const ApiError = require('../../utils/ApiError');
 const logger = require('../../utils/logger');
 const { pushNotification } = require('../notifications/notifications.service');
 const { logAdminActivity } = require('../admin/admin.service');
+const gatewayProvider = require('./gateway.provider');
+const { getSellerAvailableFunds } = require('../ledger/seller-funds');
 const {
   postPaymentConfirmed, postWalletPaymentConfirmed, postRefund, postPaymentReversed,
 } = require('../ledger/ledger.service');
+
+/**
+ * Runs after the financial transaction has committed. A failure here must not
+ * be reported as a failed payment: the money has already moved, and a retry is
+ * treated as a duplicate, so the notification would not be sent anyway.
+ */
+async function notifyAfterCommit(paymentId, notification) {
+  try {
+    await pushNotification(notification);
+  } catch (err) {
+    logger.error(`Payment ${paymentId}: notification failed after commit: ${err.message}`);
+  }
+}
 
 async function payWithWallet(order, userId) {
   return prisma.$transaction(async (tx) => {
@@ -36,8 +51,11 @@ async function payWithWallet(order, userId) {
     // its balance is too low, count will be 0 and the same message is
     // thrown, preserving the exact error behavior of the prior
     // implementation.
+    // Seller earnings held in the shared wallet are not spendable as customer
+    // money. 0 for a user with no SELLER_WALLET account.
+    const sellerFunds = Prisma.Decimal.max(0, await getSellerAvailableFunds(tx, userId));
     const debited = await tx.wallet.updateMany({
-      where: { userId, balance: { gte: order.total } },
+      where: { userId, balance: { gte: sellerFunds.plus(order.total) } },
       data: { balance: { decrement: order.total } },
     });
     if (debited.count !== 1) {
@@ -85,6 +103,8 @@ async function payWithWallet(order, userId) {
  * returns once a provider is wired in; the uniqueness requirement stays.
  */
 async function initGatewayPayment(order) {
+  if (!gatewayProvider.isGatewayAvailable()) throw new ApiError(503, 'پرداخت درگاه در حال حاضر در دسترس نیست');
+
   return prisma.$transaction(async (tx) => {
     // Lock the order row and re-check PENDING, so no new attempt can be
     // opened for an order that was just paid or cancelled.
@@ -124,37 +144,62 @@ async function pay(userId, { orderId, method }) {
   const payment = method === 'WALLET' ? await payWithWallet(order, userId) : await initGatewayPayment(order);
 
   if (payment.status === 'SUCCESS') {
-    await pushNotification({ icon: 'i-wallet', text: `پرداخت سفارش ${order.orderNumber} با موفقیت انجام شد`, scope: 'USER', targetUserId: userId });
+    await notifyAfterCommit(payment.id, { icon: 'i-wallet', text: `پرداخت سفارش ${order.orderNumber} با موفقیت انجام شد`, scope: 'USER', targetUserId: userId });
   }
   return payment;
 }
 
-/** Called by the real gateway's webhook/callback route once the charge is confirmed. */
+/**
+ * Log line for a verified callback that changed nothing. Never logs the
+ * transactionRef, signature or body.
+ */
+function logIgnoredCallback(payment, success) {
+  const reported = success ? 'success' : 'failure';
+  // REFUNDED implies an earlier success.
+  const contradicts = payment.status === 'FAILED' ? success : !success;
+  logger[contradicts ? 'warn' : 'info'](
+    `Gateway callback ignored: payment=${payment.id} status=${payment.status} reported=${reported}${contradicts ? ' (contradicts recorded status)' : ''}`,
+  );
+}
+
+/**
+ * Called by the callback route. The caller must already have authenticated the
+ * sender; the outcome itself is proven by gateway.provider.js.
+ *
+ * Allowed transitions: PENDING -> SUCCESS, PENDING -> FAILED and
+ * FAILED -> SUCCESS. The last one exists because a proven success means money
+ * may have been captured, which must never be dropped. SUCCESS and REFUNDED
+ * are never changed here.
+ */
 async function confirmGateway(transactionRef, success) {
-  const payment = await prisma.payment.findFirst({ where: { transactionRef } });
+  const payment = await prisma.payment.findFirst({ where: { transactionRef, method: 'GATEWAY' } });
   if (!payment) throw ApiError.notFound('پرداخت یافت نشد');
 
-  // Idempotency guard: a payment that's already SUCCESS/FAILED has already
-  // been settled and notified once — a duplicate/replayed callback for the
-  // same transactionRef must be a no-op, not a second state flip (which
-  // would otherwise re-fire notifications, or even flip a SUCCESS payment
-  // back to FAILED on a late/duplicate delivery from the gateway).
-  if (payment.status !== 'PENDING') return payment;
+  const claimableFrom = success ? ['PENDING', 'FAILED'] : ['PENDING'];
+
+  // Idempotency guard: a duplicate or replayed callback is a no-op.
+  if (!claimableFrom.includes(payment.status)) {
+    logIgnoredCallback(payment, success);
+    return payment;
+  }
+
+  // Throws while no provider is integrated: nothing below runs, so no status,
+  // order or Ledger change can come from an unverified callback.
+  await gatewayProvider.verifyCallbackOutcome(payment, success);
 
   const status = success ? 'SUCCESS' : 'FAILED';
 
-  // DB success path wrapped in a transaction so the PENDING -> SUCCESS/FAILED
-  // claim, the conditional order-confirm, and the Ledger PAYMENT_CONFIRMED
-  // journal (GATEWAY-only, only on a real SUCCESS claim) all commit or roll
-  // back together. Notifications stay outside — they already ran after all
-  // DB work in the pre-Ledger version of this function.
+  // DB success path wrapped in a transaction so the status claim, the
+  // conditional order-confirm, and the Ledger PAYMENT_CONFIRMED journal
+  // (GATEWAY-only, only on a real SUCCESS claim) all commit or roll back
+  // together. Notifications stay outside.
   const txResult = await prisma.$transaction(async (tx) => {
-    // Atomic claim: only the first callback for this payment can actually flip
-    // it out of PENDING. Payment gateways commonly retry/duplicate webhook
-    // delivery — without this, two concurrent callbacks could both pass the
-    // check above and both run the order-confirm + notification side effects.
+    // Atomic claim: only the first callback for this outcome can move the
+    // payment. Payment gateways commonly retry/duplicate webhook delivery —
+    // without this, two concurrent callbacks could both pass the check above
+    // and both run the order-confirm + notification side effects.
     const claim = await tx.payment.updateMany({
-      where: { id: payment.id, status: 'PENDING' },
+      where: { id: payment.id, status: { in: claimableFrom } },
       data: { status, paidAt: success ? new Date() : null },
     });
     if (claim.count === 0) return { claimed: false };
@@ -173,7 +218,7 @@ async function confirmGateway(transactionRef, success) {
 
       // Ledger — PAYMENT_CONFIRMED: GATEWAY-only (never WALLET/COD — those
       // never go through this function), and only when this call actually
-      // won the PENDING -> SUCCESS claim above. Same transaction.
+      // won the SUCCESS claim above. Same transaction.
       await postPaymentConfirmed(tx, {
         eventId: payment.id,
         actorId: null,
@@ -197,19 +242,34 @@ async function confirmGateway(transactionRef, success) {
     };
   });
 
-  if (!txResult.claimed) return prisma.payment.findUnique({ where: { id: payment.id } });
+  if (!txResult.claimed) {
+    const current = await prisma.payment.findUnique({ where: { id: payment.id } });
+    logIgnoredCallback(current, success);
+    return current;
+  }
 
-  const { order, orderClaimCount, surplusRefund } = txResult;
+  const {
+    order, orderClaimCount, surplusRefund,
+  } = txResult;
+  let outcome = 'marked_failed';
+  if (success) outcome = orderClaimCount === 0 ? `surplus_refund_requested refund=${surplusRefund.id}` : 'order_confirmed';
+  logger.info(`Gateway callback applied: payment=${payment.id} order=${order.id} outcome=${outcome}`);
+  // Read before the claim, so a FAILED written by a concurrent callback in
+  // between is not reported here; that callback logs its own line.
+  if (success && payment.status === 'FAILED') {
+    logger.warn(`Gateway payment ${payment.id} succeeded after it had been recorded as FAILED`);
+  }
+
   if (success) {
     if (orderClaimCount === 0) {
       logger.error(`Gateway payment ${payment.id} succeeded for order ${order.orderNumber} which was no longer PENDING — order left as-is, refund ${surplusRefund.id} awaits manual confirmation`);
-      await pushNotification({ icon: 'i-wallet', text: `پرداخت اضافی سفارش ${order.orderNumber} نیاز به استرداد دارد (شناسه استرداد ${surplusRefund.id})`, scope: 'ROLE', targetRole: 'ADMIN' });
-      await pushNotification({ icon: 'i-wallet', text: `پرداخت سفارش ${order.orderNumber} دریافت شد اما سفارش دیگر قابل پرداخت نبود؛ مبلغ برای استرداد ثبت شد`, scope: 'USER', targetUserId: order.userId });
+      await notifyAfterCommit(payment.id, { icon: 'i-wallet', text: `پرداخت اضافی سفارش ${order.orderNumber} نیاز به استرداد دارد (شناسه استرداد ${surplusRefund.id})`, scope: 'ROLE', targetRole: 'ADMIN' });
+      await notifyAfterCommit(payment.id, { icon: 'i-wallet', text: `پرداخت سفارش ${order.orderNumber} دریافت شد اما سفارش دیگر قابل پرداخت نبود؛ مبلغ برای استرداد ثبت شد`, scope: 'USER', targetUserId: order.userId });
     } else {
-      await pushNotification({ icon: 'i-wallet', text: `پرداخت سفارش ${order.orderNumber} با موفقیت انجام شد`, scope: 'USER', targetUserId: order.userId });
+      await notifyAfterCommit(payment.id, { icon: 'i-wallet', text: `پرداخت سفارش ${order.orderNumber} با موفقیت انجام شد`, scope: 'USER', targetUserId: order.userId });
     }
   } else {
-    await pushNotification({ icon: 'i-wallet', text: `پرداخت سفارش ${order.orderNumber} ناموفق بود`, scope: 'USER', targetUserId: order.userId });
+    await notifyAfterCommit(payment.id, { icon: 'i-wallet', text: `پرداخت سفارش ${order.orderNumber} ناموفق بود`, scope: 'USER', targetUserId: order.userId });
   }
   return prisma.payment.findUnique({ where: { id: payment.id } });
 }
@@ -243,6 +303,30 @@ async function listAll({ status, method, page = 1, pageSize = 20 } = {}) {
 }
 
 /**
+ * Admin-only: refunds by status. REQUESTED (the default) is the queue of money
+ * still owed back through the gateway, oldest first.
+ */
+async function listRefunds({ status = 'REQUESTED', page = 1, pageSize = 20 } = {}) {
+  const where = { status };
+  const [items, total] = await Promise.all([
+    prisma.paymentRefund.findMany({
+      where,
+      include: {
+        payment: { select: { method: true, status: true, transactionRef: true } },
+        order: { select: { orderNumber: true, userId: true, status: true } },
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
+    prisma.paymentRefund.count({ where }),
+  ]);
+  return {
+    items, total, page, pageSize,
+  };
+}
+
+/**
  * Sum of a payment's PROCESSED refunds only — REQUESTED (still-pending
  * gateway) refunds never count toward "has this payment been fully paid
  * back yet", since no money has actually moved for them.
@@ -252,7 +336,7 @@ async function sumProcessedRefunds(tx, paymentId) {
     where: { paymentId, status: 'PROCESSED' },
     _sum: { amount: true },
   });
-  return Number(agg._sum.amount || 0);
+  return new Prisma.Decimal(agg._sum.amount || 0);
 }
 
 /**
@@ -377,8 +461,8 @@ async function refundWallet(paymentId, amount, idempotencyKey, actor, origin, tx
   // payment.amount (pre-delivery cancellation refunds the whole thing,
   // shipping included); see fullRefundableAmount's doc above.
   const totalProcessed = await sumProcessedRefunds(tx, payment.id);
-  const refundThreshold = fullRefundableAmount != null ? Number(fullRefundableAmount) : Number(payment.amount);
-  if (totalProcessed >= refundThreshold) {
+  const refundThreshold = fullRefundableAmount ?? payment.amount;
+  if (totalProcessed.greaterThanOrEqualTo(refundThreshold)) {
     await tx.payment.updateMany({ where: { id: payment.id, status: { not: 'REFUNDED' } }, data: { status: 'REFUNDED' } });
   }
 
@@ -514,7 +598,7 @@ async function markGatewayRefundProcessed(refundId, actor) {
     // full amount. Mirrors refundWallet's rule.
     const refundThreshold = refund.origin === 'POST_DELIVERY_REFUND' ? order.subtotal : payment.amount;
     const totalProcessed = await sumProcessedRefunds(tx, payment.id);
-    if (totalProcessed >= Number(refundThreshold)) {
+    if (totalProcessed.greaterThanOrEqualTo(refundThreshold)) {
       await tx.payment.updateMany({ where: { id: payment.id, status: { not: 'REFUNDED' } }, data: { status: 'REFUNDED' } });
     }
 
@@ -775,5 +859,5 @@ async function retryCancellationRefund(refundId, idempotencyKey, actor) {
 }
 
 module.exports = {
-  pay, confirmGateway, getWallet, listAll, refundWallet, refundGateway, markGatewayRefundProcessed, rejectGatewayRefund, retryCancellationRefund,
+  pay, confirmGateway, getWallet, listAll, refundWallet, refundGateway, markGatewayRefundProcessed, rejectGatewayRefund, retryCancellationRefund, listRefunds,
 };

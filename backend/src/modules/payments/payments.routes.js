@@ -4,6 +4,7 @@ const validate = require('../../middlewares/validate.middleware');
 const { authenticate } = require('../../middlewares/auth.middleware');
 const { requirePermission } = require('../../middlewares/rbac.middleware');
 const { verifyGatewaySignature } = require('../../middlewares/gateway.middleware');
+const { gatewayCallbackLimiter } = require('../../middlewares/rateLimit.middleware');
 const { PERMISSIONS } = require('../roles/permissions.constants');
 const { paySchema, gatewayCallbackSchema, listQuerySchema } = require('./payments.validation');
 
@@ -14,7 +15,7 @@ const { paySchema, gatewayCallbackSchema, listQuerySchema } = require('./payment
 // verification scheme there for the chosen provider's actual mechanism
 // before going live — this generic HMAC layer is a vendor-agnostic
 // placeholder, not a claim that it matches any specific provider's contract.
-router.post('/gateway/callback', verifyGatewaySignature, validate({ body: gatewayCallbackSchema }), controller.gatewayCallback);
+router.post('/gateway/callback', gatewayCallbackLimiter, verifyGatewaySignature, validate({ body: gatewayCallbackSchema }), controller.gatewayCallback);
 
 router.use(authenticate);
 router.post('/', requirePermission(PERMISSIONS.PAYMENTS_CREATE_SELF), validate({ body: paySchema }), controller.pay);
