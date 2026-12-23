@@ -2554,6 +2554,7 @@
                 <option value="all">همه وضعیت‌ها</option>
                 <option value="OUTSTANDING">معلق</option>
                 <option value="RECOVERED">بازیابی‌شده</option>
+                <option value="VOIDED">لغوشده</option>
               </select>
             </div>
           </div>
@@ -9127,10 +9128,12 @@ let apLiabilitiesStatusFilter = 'all';
 const LIABILITY_STATUS_LABELS_FA = {
   OUTSTANDING: 'معلق',
   RECOVERED: 'بازیابی‌شده',
+  VOIDED: 'لغوشده',
 };
 const LIABILITY_STATUS_CLASS = {
   OUTSTANDING: 'st-pend',
   RECOVERED: 'st-done',
+  VOIDED: 'st-rej',
 };
 
 function apLiabilityFindLocal(id) {
@@ -9148,7 +9151,7 @@ function apLiabilitiesErrorMessage(err) {
 }
 
 function apLiabilityRowHtml(l) {
-  const status = l.status || '';
+  const status = l.resolution || l.status || '';
   const label = LIABILITY_STATUS_LABELS_FA[status] || status;
   const cls = LIABILITY_STATUS_CLASS[status] || 'st-return';
   const code = '#' + String(l.id || '').slice(0, 8).toUpperCase();
@@ -9161,7 +9164,7 @@ function apLiabilityRowHtml(l) {
     <td>${escapeHtml(apLiabilitySellerMobile(l))}</td>
     <td>${escapeHtml(apLiabilityStoreName(l))}</td>
     <td>${escapeHtml(apLiabilityOrderLabel(l))}</td>
-    <td style="font-weight:700;">${fmtPriceFa(l.amount)} تومان</td>
+    <td style="font-weight:700;">${fmtPriceFa(status === 'VOIDED' ? 0 : l.amount)} تومان</td>
     <td><div class="order-status ${cls}">${escapeHtml(label)}</div></td>
     <td>${createdDate}</td>
     <td>${recoveredDate}</td>
@@ -9246,14 +9249,14 @@ function apLiabilityOpenDetail(id) {
   apModalEditId = null;
   title.textContent = 'جزئیات بدهی معلق فروشنده';
   if (!l) { body.innerHTML = '<div class="pending-note" style="margin-top:0;">بدهی یافت نشد</div>'; overlay.style.display = 'flex'; return; }
-  const status = l.status || '';
+  const status = l.resolution || l.status || '';
   const label = LIABILITY_STATUS_LABELS_FA[status] || status;
   const cls = LIABILITY_STATUS_CLASS[status] || 'st-return';
   const createdDate = l.createdAt ? new Date(l.createdAt).toLocaleDateString('fa-IR-u-nu-latn') : '—';
   const recoveredDate = l.recoveredAt ? new Date(l.recoveredAt).toLocaleDateString('fa-IR-u-nu-latn') : '—';
   body.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;">
-      <div style="font-weight:700;font-size:15px;">${fmtPriceFa(l.amount)} تومان</div>
+      <div style="font-weight:700;font-size:15px;">${fmtPriceFa(status === 'VOIDED' ? 0 : l.amount)} تومان</div>
       <div class="order-status ${cls}">${escapeHtml(label)}</div>
     </div>
     <div style="font-size:12px;color:var(--gray-500);margin-bottom:10px;">شناسه: ${escapeHtml(l.id || '—')}</div>

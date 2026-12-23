@@ -647,6 +647,8 @@ async function postPayoutProcessed(tx, {
  *
  * Posts, per ledger.constants.js's EVENT_ACCOUNT_MAP.REFUND:
  *   CREDIT CUSTOMER_WALLET (customerId)      customerAmount
+ *          (PAYMENT_GATEWAY_CLEARING instead when viaGateway)
+ *   DEBIT  PLATFORM_CASH (PLATFORM)          sellerRefunds[].recoveredToCashAmount
  *   DEBIT  SELLER_WALLET (per store)         sellerRefunds[].collectedAmount
  *   DEBIT  PLATFORM_REVENUE (PLATFORM)       commissionAmount
  *   DEBIT  PLATFORM_RECEIVABLE (PLATFORM)    sellerRefunds[].shortfallAmount
@@ -722,18 +724,21 @@ async function postPayoutProcessed(tx, {
  */
 async function postRefund(tx, {
   eventId, actorId = null, currency = LEDGER_CURRENCY, customerId, customerAmount, sellerRefunds, commissionAmount,
+  viaGateway = false,
 }) {
-  if (!customerId) throw ApiError.internal('postRefund requires customerId');
+  if (!viaGateway && !customerId) throw ApiError.internal('postRefund requires customerId');
   if (!Array.isArray(sellerRefunds) || sellerRefunds.length === 0) {
     throw ApiError.internal('postRefund requires a non-empty sellerRefunds array');
   }
 
   const mapping = EVENT_ACCOUNT_MAP.REFUND;
 
-  const customerAccount = await getOrCreateAccount(tx, mapping.creditCustomerOwnerType, customerId, currency);
+  const creditAccount = viaGateway
+    ? await getOrCreateAccount(tx, mapping.creditGatewayOwnerType, PLATFORM_LEDGER_OWNER_ID, currency)
+    : await getOrCreateAccount(tx, mapping.creditCustomerOwnerType, customerId, currency);
 
   const legs = [
-    { accountId: customerAccount.id, direction: 'CREDIT', amount: customerAmount },
+    { accountId: creditAccount.id, direction: 'CREDIT', amount: customerAmount },
   ];
 
   // P2.9 — resolved lazily, at most once: PLATFORM_RECEIVABLE is a
@@ -748,7 +753,7 @@ async function postRefund(tx, {
 
   // eslint-disable-next-line no-restricted-syntax
   for (const {
-    storeId, sellerId, collectedAmount = 0, shortfallAmount = 0,
+    storeId, sellerId, collectedAmount = 0, shortfallAmount = 0, recoveredToCashAmount = 0,
   } of sellerRefunds) {
     if (!sellerId) throw ApiError.internal('postRefund requires sellerId for every sellerRefunds entry');
     if (!storeId) throw ApiError.internal('postRefund requires storeId for every sellerRefunds entry');
@@ -757,6 +762,12 @@ async function postRefund(tx, {
       // eslint-disable-next-line no-await-in-loop
       const sellerAccount = await getOrCreateAccount(tx, mapping.debitSellerOwnerType, sellerId, currency);
       legs.push({ accountId: sellerAccount.id, direction: 'DEBIT', amount: collectedAmount });
+    }
+
+    if (new Prisma.Decimal(recoveredToCashAmount).greaterThan(0)) {
+      // eslint-disable-next-line no-await-in-loop
+      const cashAccount = await getOrCreateAccount(tx, mapping.debitRecoveredCashOwnerType, PLATFORM_LEDGER_OWNER_ID, currency);
+      legs.push({ accountId: cashAccount.id, direction: 'DEBIT', amount: recoveredToCashAmount });
     }
 
     if (new Prisma.Decimal(shortfallAmount).greaterThan(0)) {

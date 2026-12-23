@@ -204,6 +204,10 @@ const EVENT_ACCOUNT_MAP = {
   // occurred — see postRefund's own doc comment.
   REFUND: {
     creditCustomerOwnerType: 'CUSTOMER_WALLET',
+    // GATEWAY refunds return money through the gateway, not to the wallet.
+    creditGatewayOwnerType: 'PAYMENT_GATEWAY_CLEARING',
+    // Offsets recoveries already credited to cash before confirmation.
+    debitRecoveredCashOwnerType: 'PLATFORM_CASH',
     debitSellerOwnerType: 'SELLER_WALLET',
     debitRevenueOwnerType: 'PLATFORM_REVENUE',
     debitReceivableOwnerType: 'PLATFORM_RECEIVABLE',

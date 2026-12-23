@@ -2,7 +2,7 @@ const { z } = require('zod');
 
 // GET /admin/payout-liabilities — same pagination convention as
 // payouts.validation.js's adminListQuerySchema.
-const liabilityStatusEnum = z.enum(['OUTSTANDING', 'RECOVERED']);
+const liabilityStatusEnum = z.enum(['OUTSTANDING', 'RECOVERED', 'VOIDED']);
 
 const adminListQuerySchema = z.object({
   status: liabilityStatusEnum.optional(),

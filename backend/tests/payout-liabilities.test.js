@@ -227,7 +227,7 @@ describe('Phase 6 — Liability recovery on settlement', () => {
 
     const creditTx = await prisma.walletTransaction.findFirst({ where: { refId: order.items[0].id, type: 'CREDIT' } });
     expect(creditTx).not.toBeNull();
-    expect(Number(creditTx.amount)).toBe(16000);
+    expect(Number(creditTx.amount)).toBe(36000); // gross; the 20000 recovery is its own DEBIT
   });
 
   test('partial recovery: liability stays OUTSTANDING with a reduced amount, wallet receives nothing', async () => {
@@ -246,7 +246,7 @@ describe('Phase 6 — Liability recovery on settlement', () => {
     expect(Number(walletAfter.balance)).toBe(Number(walletBefore.balance)); // nothing credited — fully absorbed
 
     const creditTx = await prisma.walletTransaction.findFirst({ where: { refId: order.items[0].id, type: 'CREDIT' } });
-    expect(creditTx).toBeNull(); // no zero-amount noise row
+    expect(Number(creditTx.amount)).toBe(36000); // gross, offset by the 36000 recovery DEBIT
   });
 
   test('FIFO ordering: the older liability is recovered first even if created after a newer one in insertion order', async () => {

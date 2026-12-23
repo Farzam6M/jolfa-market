@@ -62,15 +62,14 @@ const { postLiabilityRecovery } = require('../ledger/ledger.service');
  * the shape a single-row CAS protects; see createPayout for the other
  * shape — a plain aggregate read — which needs Serializable instead).
  *
+ * Liabilities of a not-yet-confirmed GATEWAY refund are skipped.
+ *
  * Every actual recovery (recoverable > 0) also writes exactly one
  * WalletTransaction DEBIT row (existing `reason`/`refId` fields, refId =
- * the liability's id) as the audit trail for that recovery. This row is
- * intentionally NOT paired with a Wallet.balance mutation: the approved
- * design credits the wallet only the FINAL remainder after recovery
- * (never the gross earning followed by a separate debit), so there is no
- * temporary "inflate then claw back" balance movement to record — the
- * DEBIT row's existence is itself the durable record of "this much of
- * this earning went to liability, not to the wallet".
+ * the liability's id) as the audit trail for that recovery. This row has no
+ * separate Wallet.balance mutation: the caller records the gross earning as a
+ * CREDIT and adds only the remainder to the balance, so CREDIT - DEBIT equals
+ * the balance movement without ever inflating the balance.
  */
 async function recoverSellerLiabilities(tx, sellerId, earningAmount, orderItemSettlementId) {
   const earning = Number(earningAmount) || 0;
@@ -87,8 +86,22 @@ async function recoverSellerLiabilities(tx, sellerId, earningAmount, orderItemSe
   let totalRecovered = 0;
 
   // eslint-disable-next-line no-restricted-syntax
-  for (const liability of liabilities) {
+  for (const candidate of liabilities) {
     if (remaining <= 0) break;
+    let liability = candidate;
+
+    // A GATEWAY refund has no PLATFORM_RECEIVABLE until it is confirmed, so
+    // its liability is not recovered before then (it stays OUTSTANDING and
+    // still caps payouts). Once PROCESSED is visible, re-read the row: the
+    // confirmation commits status and receivable link together.
+    if (liability.refundId && !liability.ledgerReceivableEntryId) {
+      // eslint-disable-next-line no-await-in-loop
+      const refund = await tx.paymentRefund.findUnique({ where: { id: liability.refundId }, select: { status: true } });
+      if (refund && refund.status !== 'PROCESSED') continue; // eslint-disable-line no-continue
+      // eslint-disable-next-line no-await-in-loop
+      liability = await tx.sellerPayoutLiability.findUnique({ where: { id: candidate.id } });
+      if (!liability || liability.status !== 'OUTSTANDING') continue; // eslint-disable-line no-continue
+    }
 
     const liabilityRemaining = Number(liability.amount);
     if (liabilityRemaining <= 0) continue; // defensive: shouldn't exist on an OUTSTANDING row
@@ -186,8 +199,13 @@ async function getOutstandingLiabilityTotal(tx, sellerId) {
 async function listLiabilities({
   status, sellerId, page = 1, pageSize = 20,
 } = {}) {
+  // VOIDED is derived: a RECOVERED row whose refund was rejected.
+  const notVoided = { OR: [{ refundId: null }, { refund: { is: { status: { not: 'FAILED' } } } }] };
+  let statusWhere = status ? { status } : {};
+  if (status === 'VOIDED') statusWhere = { refund: { is: { status: 'FAILED' } } };
+  if (status === 'RECOVERED') statusWhere = { status, ...notVoided };
   const where = {
-    ...(status ? { status } : {}),
+    ...statusWhere,
     ...(sellerId ? { sellerId } : {}),
   };
 
@@ -198,6 +216,7 @@ async function listLiabilities({
         seller: { select: { id: true, name: true, mobile: true } },
         order: { select: { id: true, orderNumber: true } },
         store: { select: { id: true, name: true } },
+        refund: { select: { status: true } },
       },
       orderBy: { createdAt: 'desc' },
       skip: (page - 1) * pageSize,
@@ -207,7 +226,18 @@ async function listLiabilities({
   ]);
 
   return {
-    items, total, page, pageSize,
+    items: items.map(({ refund, ...liability }) => {
+      const voided = refund?.status === 'FAILED';
+      let recoveredAmount = null; // unknown for rows without originalAmount
+      if (voided) recoveredAmount = 0;
+      else if (liability.originalAmount != null) {
+        recoveredAmount = Number(liability.originalAmount) - Number(liability.amount);
+      }
+      return { ...liability, resolution: voided ? 'VOIDED' : liability.status, recoveredAmount };
+    }),
+    total,
+    page,
+    pageSize,
   };
 }
 

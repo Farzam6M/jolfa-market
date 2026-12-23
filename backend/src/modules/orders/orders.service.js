@@ -1,3 +1,4 @@
+const { Prisma } = require('@prisma/client');
 const { prisma } = require('../../config/database');
 const ApiError = require('../../utils/ApiError');
 const { generateOrderNumber } = require('../../utils/orderNumber');
@@ -7,7 +8,7 @@ const { logAdminActivity } = require('../admin/admin.service');
 const { pushNotification } = require('../notifications/notifications.service');
 const { PERMISSIONS } = require('../roles/permissions.constants');
 const { resolveCommissionRate } = require('../commission-rules/commission-rules.service');
-const { refundWallet, refundGateway } = require('../payments/payments.service');
+const { refundWallet, refundGateway, retryCancellationRefund } = require('../payments/payments.service');
 const { recoverSellerLiabilities } = require('../payout-liabilities/payout-liabilities.service');
 const {
   postSettlement, postRefund, postPaymentReversed,
@@ -417,7 +418,7 @@ async function listSettlementsForStore(userId, { page = 1, pageSize = 20 } = {})
  * is run through payout-liabilities.service.js#recoverSellerLiabilities
  * (in this same `tx`), which FIFO-recovers as much as possible against
  * the seller's OUTSTANDING SellerPayoutLiability rows and returns
- * whatever remains. Only that remainder is credited to the wallet — the
+ * whatever remains. Only that remainder is added to Wallet.balance — the
  * gross `sellerEarning` itself, and everything computed from it
  * (OrderItemSettlement's snapshot, commission), is completely unchanged;
  * only how much of it reaches the wallet differs. For a seller with no
@@ -473,6 +474,24 @@ async function settleDeliveredOrder(tx, order) {
       sellerEarning,
     });
 
+    // History shows the gross earning as a CREDIT and each liability recovery
+    // below as its own DEBIT, so CREDIT - DEBIT equals the balance movement.
+    if (sellerEarning > 0) {
+      // eslint-disable-next-line no-await-in-loop
+      const wallet = await tx.wallet.findUnique({ where: { userId: store.sellerId } });
+      if (!wallet) throw ApiError.internal('کیف پول فروشنده برای تسویه یافت نشد');
+      // eslint-disable-next-line no-await-in-loop
+      await tx.walletTransaction.create({
+        data: {
+          walletId: wallet.id,
+          type: 'CREDIT',
+          amount: sellerEarning,
+          reason: `تسویه سفارش ${order.orderNumber}`,
+          refId: item.id,
+        },
+      });
+    }
+
     // Phase 6: recover as much of this earning as possible against the
     // seller's OUTSTANDING liabilities (FIFO) BEFORE crediting anything —
     // see recoverSellerLiabilities' own comment for why this happens
@@ -499,25 +518,6 @@ async function settleDeliveredOrder(tx, order) {
     });
     if (credited.count !== 1) {
       throw ApiError.internal('کیف پول فروشنده برای تسویه یافت نشد');
-    }
-
-    // Only record a CREDIT WalletTransaction when money actually reached
-    // the wallet — a fully-recovered earning (remainder 0) already has
-    // its own audit trail via recoverSellerLiabilities' DEBIT row(s), so
-    // a zero-amount CREDIT here would be pure noise, not a real event.
-    if (remainingSellerEarning > 0) {
-      // eslint-disable-next-line no-await-in-loop
-      const wallet = await tx.wallet.findUnique({ where: { userId: store.sellerId } });
-      // eslint-disable-next-line no-await-in-loop
-      await tx.walletTransaction.create({
-        data: {
-          walletId: wallet.id,
-          type: 'CREDIT',
-          amount: remainingSellerEarning,
-          reason: `تسویه سفارش ${order.orderNumber}`,
-          refId: item.id,
-        },
-      });
     }
   }
 }
@@ -694,11 +694,12 @@ async function updateStatus(orderId, status, actor) {
  * Per requested item, using the ORIGINAL settlement's snapshot (never the
  * live CommissionRule):
  *   refundedGrossAmount      = OrderItem.priceSnapshot * qty
- *   refundedCommissionAmount = round(refundedGrossAmount * settlement.commissionRate / 100)
+ *   refundedCommissionAmount = round(settlement.commissionAmount * cumulativeQty / OrderItem.qty)
+ *                              - commission already reversed
  *   refundedSellerEarning    = refundedGrossAmount - refundedCommissionAmount
- * This mirrors settleDeliveredOrder's own formula exactly (same rate,
- * same rounding), just run backwards for the returned quantity. The
- * OrderItemSettlement row itself is only ever read here, never written.
+ * The cumulative allocation keeps the total reversed commission within what
+ * settlement actually charged. The OrderItemSettlement row itself is only
+ * ever read here, never written.
  *
  * Wallet clawback is all-or-nothing only in the sense that this whole
  * $transaction is: every affected store's seller wallet is debited by an
@@ -723,7 +724,7 @@ async function updateStatus(orderId, status, actor) {
  * refund more than the item's original qty — Postgres aborts the loser
  * with a serialization failure instead, which surfaces here as a 409.
  */
-async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKey) {
+async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKey, { retryOf } = {}) {
   if (!items || !items.length) throw ApiError.badRequest('حداقل یک قلم برای استرداد لازم است');
   if (!idempotencyKey) throw ApiError.badRequest('کلید idempotency برای استرداد الزامی است');
 
@@ -743,6 +744,24 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
       // refunded the payment must still return its original result.
       const replay = await findRefundReplay(tx, storedKey, requestedQty);
       if (replay) return replay;
+
+      // Retry of a rejected attempt: it must be definitively FAILED, and no
+      // later live refund may cover any of the same items. Checked inside this
+      // Serializable transaction so two retries cannot both pass.
+      if (retryOf) {
+        const source = await tx.paymentRefund.findUnique({ where: { id: retryOf } });
+        if (!source || source.status !== 'FAILED') throw ApiError.conflict('فقط استرداد ردشده قابل درخواست مجدد است');
+        const later = await tx.paymentRefund.findFirst({
+          where: {
+            id: { not: source.id },
+            orderId,
+            status: { not: 'FAILED' },
+            createdAt: { gte: source.createdAt },
+            reversals: { some: { settlement: { orderItemId: { in: [...requestedQty.keys()] } } } },
+          },
+        });
+        if (later) throw ApiError.conflict('برای این اقلام درخواست استرداد جدیدتری ثبت شده است');
+      }
 
       const order = await tx.order.findUnique({ where: { id: orderId } });
       if (!order) throw ApiError.notFound('سفارش یافت نشد');
@@ -768,7 +787,8 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
         const orderItem = await tx.orderItem.findUnique({
           where: { id: line.orderItemId },
           include: {
-            settlement: { include: { reversals: true } },
+            // Reversals of a rejected (FAILED) refund never took effect.
+            settlement: { include: { reversals: { where: { refund: { status: { not: 'FAILED' } } } } } },
             store: { select: { sellerId: true } },
           },
         });
@@ -782,7 +802,21 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
         }
 
         const refundedGrossAmount = Number(orderItem.priceSnapshot) * line.qty;
-        const refundedCommissionAmount = Math.round((refundedGrossAmount * Number(orderItem.settlement.commissionRate)) / 100);
+        // Commission is allocated cumulatively from the ORIGINAL charged
+        // amount, so rounding can never add up to more than was charged and
+        // the last unit returns exactly the remainder.
+        const chargedCommission = new Prisma.Decimal(orderItem.settlement.commissionAmount);
+        const reversedCommission = orderItem.settlement.reversals.reduce(
+          (s, r) => s.plus(r.refundedCommissionAmount), new Prisma.Decimal(0),
+        );
+        const commissionDue = chargedCommission.times(alreadyRefundedQty + line.qty)
+          .dividedBy(orderItem.qty)
+          .toDecimalPlaces(0, Prisma.Decimal.ROUND_HALF_UP);
+        const refundedCommissionAmount = Math.max(0, Math.min(
+          commissionDue.minus(reversedCommission).toNumber(),
+          chargedCommission.minus(reversedCommission).toNumber(),
+          refundedGrossAmount,
+        ));
         const refundedSellerEarning = refundedGrossAmount - refundedCommissionAmount;
 
         totalCustomerRefund += refundedGrossAmount;
@@ -1057,7 +1091,29 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
   return result;
 }
 
+/**
+ * Admin-only: a new attempt for a rejected GATEWAY refund of any origin, under
+ * a new client idempotency key. The rejected attempt is never modified.
+ */
+async function retryRejectedRefund(refundId, idempotencyKey, actor) {
+  const source = await prisma.paymentRefund.findUnique({
+    where: { id: refundId },
+    include: { reversals: { include: { settlement: { select: { orderItemId: true } } } } },
+  });
+  if (!source) throw ApiError.notFound('درخواست استرداد یافت نشد');
+  if (source.origin === 'PRE_DELIVERY_CANCELLATION') return retryCancellationRefund(source.id, idempotencyKey, actor);
+  if (source.origin !== 'POST_DELIVERY_REFUND') throw ApiError.conflict('این استرداد قدیمی است و نیاز به تطبیق دستی دارد');
+
+  const items = source.reversals.map((r) => ({ orderItemId: r.settlement.orderItemId, qty: r.refundedQty }));
+  const result = await refundDeliveredOrder(
+    source.orderId, items, source.reversals[0]?.reason, actor,
+    `retry:${source.id}:${idempotencyKey}`, { retryOf: source.id },
+  );
+  return result.refund;
+}
+
 module.exports = {
+  retryRejectedRefund,
   checkout,
   getById,
   listMine,

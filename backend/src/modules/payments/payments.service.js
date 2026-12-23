@@ -256,6 +256,22 @@ async function sumProcessedRefunds(tx, paymentId) {
 }
 
 /**
+ * Row-locks a SUCCESS payment until `tx` ends (a no-op UPDATE). Everything
+ * that decides about a payment's refunds takes this lock first: a second
+ * transaction waits (and under Serializable then aborts with P2034), so it can
+ * never act on a view that misses the first one's refund.
+ */
+function lockPayment(tx, paymentId) {
+  return tx.payment.updateMany({ where: { id: paymentId, status: 'SUCCESS' }, data: { status: 'SUCCESS' } });
+}
+
+/** One unresolved refund per payment: while it is REQUESTED, no new one. */
+async function assertNoPendingRefund(tx, paymentId) {
+  const pending = await tx.paymentRefund.findFirst({ where: { paymentId, status: 'REQUESTED' } });
+  if (pending) throw ApiError.conflict('یک درخواست استرداد برای این پرداخت هنوز در انتظار نتیجه است');
+}
+
+/**
  * Refunds a WALLET payment: credits the customer's wallet immediately
  * (money for a WALLET payment lives entirely inside this app, so there is
  * nothing to wait on) and records the refund as PROCESSED right away.
@@ -305,12 +321,19 @@ async function refundWallet(paymentId, amount, idempotencyKey, actor, origin, tx
     throw ApiError.internal('refundWallet requires an explicit origin (PRE_DELIVERY_CANCELLATION or POST_DELIVERY_REFUND)');
   }
 
+  // The lock below only holds inside a transaction, so open one if needed.
+  if (tx === prisma) {
+    return prisma.$transaction((t) => refundWallet(paymentId, amount, idempotencyKey, actor, origin, t, fullRefundableAmount));
+  }
+  await lockPayment(tx, paymentId);
+
   const existing = await tx.paymentRefund.findUnique({ where: { idempotencyKey } });
   if (existing) return existing; // Idempotent replay — no second credit, no duplicate row.
 
   const payment = await tx.payment.findUnique({ where: { id: paymentId } });
   if (!payment) throw ApiError.notFound('پرداخت یافت نشد');
   if (payment.status !== 'SUCCESS') throw ApiError.conflict('فقط پرداخت موفق قابل استرداد است');
+  await assertNoPendingRefund(tx, payment.id);
 
   const order = await tx.order.findUnique({ where: { id: payment.orderId } });
 
@@ -372,6 +395,7 @@ async function refundWallet(paymentId, amount, idempotencyKey, actor, origin, tx
  * PROCESSED.
  *
  * Same idempotency contract and `tx` parameter as refundWallet — see there.
+ * Refused while another refund of this payment is REQUESTED.
  *
  * `origin` (P2.4) — same required, no-default PaymentRefundOrigin contract
  * as refundWallet's — see that function's doc comment. Persisted here too;
@@ -391,12 +415,19 @@ async function refundGateway(paymentId, amount, idempotencyKey, actor, origin, t
     throw ApiError.internal('refundGateway requires an explicit origin (PRE_DELIVERY_CANCELLATION or POST_DELIVERY_REFUND)');
   }
 
+  // The lock below only holds inside a transaction, so open one if needed.
+  if (tx === prisma) {
+    return prisma.$transaction((t) => refundGateway(paymentId, amount, idempotencyKey, actor, origin, t));
+  }
+  await lockPayment(tx, paymentId);
+
   const existing = await tx.paymentRefund.findUnique({ where: { idempotencyKey } });
   if (existing) return existing;
 
   const payment = await tx.payment.findUnique({ where: { id: paymentId } });
   if (!payment) throw ApiError.notFound('پرداخت یافت نشد');
   if (payment.status !== 'SUCCESS') throw ApiError.conflict('فقط پرداخت موفق قابل استرداد است');
+  await assertNoPendingRefund(tx, payment.id);
 
   return tx.paymentRefund.create({
     data: {
@@ -452,7 +483,8 @@ async function refundGateway(paymentId, amount, idempotencyKey, actor, origin, t
  *     correct after arbitrary delay and arbitrary intervening partial
  *     recovery. Posts REFUND with the resulting per-store legs (a store
  *     with no liability row simply has shortfallAmount = 0, reproducing
- *     the old Case A shape exactly), links every liability created by
+ *     the old Case A shape exactly; the credit goes to
+ *     PAYMENT_GATEWAY_CLEARING, not CUSTOMER_WALLET), links every liability created by
  *     this refund to its own PLATFORM_RECEIVABLE LedgerEntry, then flips
  *     ledgerStatus -> 'POSTED' either way.
  *   - origin/ledgerStatus NULL (legacy row, created before P2.4): money
@@ -469,14 +501,20 @@ async function markGatewayRefundProcessed(refundId, actor) {
 
     let refund = await tx.paymentRefund.findUnique({ where: { id: refundId } });
     if (!refund) throw ApiError.notFound('درخواست استرداد یافت نشد');
-    if (claimed.count === 0) return refund; // Already PROCESSED (or was never REQUESTED) — no-op, no second Ledger posting.
+    if (refund.status === 'FAILED') throw ApiError.conflict('این درخواست استرداد قبلاً رد شده است');
+    if (claimed.count === 0) return refund; // Already PROCESSED — no-op, no second Ledger posting.
 
     const payment = await tx.payment.findUnique({ where: { id: refund.paymentId } });
-    // Payment -> REFUNDED only once ALL of its PROCESSED refunds (across
-    // possibly several partial gateway confirmations) add up to the full
-    // original amount — mirrors refundWallet's same rule.
+    const order = await tx.order.findUnique({ where: { id: refund.orderId } });
+    // Lock the payment row so that concurrent confirmations of two partial
+    // refunds cannot both miss each other in the sum below.
+    await lockPayment(tx, payment.id);
+    // Payment -> REFUNDED once PROCESSED refunds cover everything refundable:
+    // the item subtotal after delivery (shipping is not refundable), else the
+    // full amount. Mirrors refundWallet's rule.
+    const refundThreshold = refund.origin === 'POST_DELIVERY_REFUND' ? order.subtotal : payment.amount;
     const totalProcessed = await sumProcessedRefunds(tx, payment.id);
-    if (totalProcessed >= Number(payment.amount)) {
+    if (totalProcessed >= Number(refundThreshold)) {
       await tx.payment.updateMany({ where: { id: payment.id, status: { not: 'REFUNDED' } }, data: { status: 'REFUNDED' } });
     }
 
@@ -533,21 +571,48 @@ async function markGatewayRefundProcessed(refundId, actor) {
       const liabilities = await tx.sellerPayoutLiability.findMany({ where: { refundId: refund.id } });
       const liabilityByStoreId = new Map(liabilities.map((l) => [l.storeId, l]));
 
-      const order = await tx.order.findUnique({ where: { id: refund.orderId } });
+      // Recoveries made before this confirmation had no receivable to clear and
+      // credited PLATFORM_CASH. Read those exact entries; if they do not match
+      // the liability's own movement, post nothing and leave it REQUESTED.
+      const cashByStoreId = new Map();
+      // eslint-disable-next-line no-restricted-syntax
+      for (const liability of liabilities) {
+        // eslint-disable-next-line no-await-in-loop
+        const credits = await tx.ledgerEntry.findMany({
+          where: {
+            direction: 'CREDIT',
+            account: { ownerType: 'PLATFORM_CASH' },
+            journal: { eventType: 'LIABILITY_RECOVERY', eventId: { endsWith: `:${liability.id}` } },
+          },
+        });
+        const creditedToCash = credits.reduce((sum, e) => sum.plus(e.amount), new Prisma.Decimal(0));
+        const moved = new Prisma.Decimal(liability.originalAmount ?? liability.amount).minus(liability.amount);
+        if (!creditedToCash.equals(moved)) {
+          throw ApiError.conflict('سوابق بازیابی بدهی با دفتر کل همخوانی ندارد؛ نیاز به تطبیق دستی دارد');
+        }
+        cashByStoreId.set(liability.storeId, creditedToCash);
+      }
 
       const sellerRefunds = Array.from(storeTotals.entries()).map(([storeId, { sellerId, requestedAmount }]) => {
         const liability = liabilityByStoreId.get(storeId);
         const shortfallAmount = liability ? new Prisma.Decimal(liability.originalAmount ?? liability.amount) : new Prisma.Decimal(0);
         const collectedAmount = requestedAmount.minus(shortfallAmount);
+        // Carry only what is still owed as a receivable; offset the rest
+        // against the cash credits verified above.
+        const outstanding = liability ? new Prisma.Decimal(liability.amount) : new Prisma.Decimal(0);
         return {
-          storeId, sellerId, collectedAmount, shortfallAmount,
+          storeId,
+          sellerId,
+          collectedAmount,
+          shortfallAmount: outstanding,
+          recoveredToCashAmount: cashByStoreId.get(storeId) || new Prisma.Decimal(0),
         };
       });
 
       const { receivableEntryByStoreId } = await postRefund(tx, {
         eventId: refund.id,
         actorId: null,
-        customerId: order.userId,
+        viaGateway: true,
         customerAmount: refund.amount,
         sellerRefunds,
         commissionAmount: commissionTotal,
@@ -594,6 +659,121 @@ async function markGatewayRefundProcessed(refundId, actor) {
   });
 }
 
+/**
+ * Admin-only: the gateway DEFINITIVELY did not perform this refund. A pending or
+ * unknown provider outcome must stay REQUESTED. In one transaction:
+ * REQUESTED -> FAILED, seller clawbacks are credited back and the refund's
+ * liabilities are closed. No Journal is posted, because a GATEWAY
+ * refund posts nothing before confirmation. Its reversal rows are kept for
+ * audit and ignored by refundDeliveredOrder, so the items are refundable again.
+ *
+ * Cancellation and surplus-capture refunds have no seller effects.
+ *
+ * The schema has no VOIDED status, so a closed liability is RECOVERED (the only
+ * terminal one) with `amount` unchanged and recoveredAt NULL. It is identified
+ * as voided by its refund being FAILED; nothing was recovered.
+ */
+async function rejectGatewayRefund(refundId, reason, actor) {
+  const result = await prisma.$transaction(async (tx) => {
+    const claimed = await tx.paymentRefund.updateMany({
+      where: { id: refundId, status: 'REQUESTED', origin: { in: ['PRE_DELIVERY_CANCELLATION', 'POST_DELIVERY_REFUND'] } },
+      data: { status: 'FAILED', reason: reason || 'استرداد درگاه پرداخت رد شد' },
+    });
+
+    const refund = await tx.paymentRefund.findUnique({ where: { id: refundId } });
+    if (!refund) throw ApiError.notFound('درخواست استرداد یافت نشد');
+    if (claimed.count === 0) {
+      if (refund.status === 'FAILED') return { refund, rejected: false };
+      if (refund.status === 'PROCESSED') throw ApiError.conflict('استرداد تأییدشده قابل رد کردن نیست');
+      // Legacy row with no origin: its side effects are unknown.
+      throw ApiError.conflict('این استرداد قدیمی است و نیاز به تطبیق دستی دارد');
+    }
+
+    const order = await tx.order.findUnique({ where: { id: refund.orderId } });
+    const reversals = await tx.orderItemSettlementReversal.findMany({
+      where: { refundId: refund.id },
+      include: { settlement: { include: { store: { select: { sellerId: true } } } } },
+    });
+    const storeTotals = new Map(); // storeId -> { sellerId, amount }
+    reversals.forEach((reversal) => {
+      const { storeId } = reversal.settlement;
+      const total = storeTotals.get(storeId)
+        || { sellerId: reversal.settlement.store.sellerId, amount: new Prisma.Decimal(0) };
+      total.amount = total.amount.plus(reversal.refundedSellerEarning);
+      storeTotals.set(storeId, total);
+    });
+
+    const liabilities = await tx.sellerPayoutLiability.findMany({ where: { refundId: refund.id } });
+    // eslint-disable-next-line no-restricted-syntax
+    for (const liability of liabilities) {
+      // Partly recovered (possible only for rows recovered before this rule
+      // existed) cannot be undone automatically: roll everything back.
+      const untouched = liability.status === 'OUTSTANDING' && liability.originalAmount != null
+        && new Prisma.Decimal(liability.amount).equals(liability.originalAmount);
+      const closed = untouched ? await tx.sellerPayoutLiability.updateMany({ // eslint-disable-line no-await-in-loop
+        where: { id: liability.id, status: 'OUTSTANDING', amount: liability.amount },
+        data: { status: 'RECOVERED', reason: `لغو بدهی به‌دلیل رد استرداد ${refund.id}` },
+      }) : { count: 0 };
+      if (closed.count !== 1) {
+        throw ApiError.conflict('بدهی این استرداد قبلاً تغییر کرده است؛ نیاز به تطبیق دستی دارد');
+      }
+      const total = storeTotals.get(liability.storeId);
+      total.amount = total.amount.minus(liability.originalAmount);
+    }
+
+    // What remains per store is exactly what was taken from the wallet.
+    // eslint-disable-next-line no-restricted-syntax
+    for (const [storeId, { sellerId, amount }] of storeTotals) {
+      if (!amount.greaterThan(0)) continue; // eslint-disable-line no-continue
+      // eslint-disable-next-line no-await-in-loop
+      const credited = await tx.wallet.updateMany({ where: { userId: sellerId }, data: { balance: { increment: amount } } });
+      if (credited.count !== 1) throw ApiError.internal('کیف پول فروشنده برای بازگشت وجه یافت نشد');
+      // eslint-disable-next-line no-await-in-loop
+      const wallet = await tx.wallet.findUnique({ where: { userId: sellerId } });
+      // eslint-disable-next-line no-await-in-loop
+      await tx.walletTransaction.create({
+        data: {
+          walletId: wallet.id, type: 'CREDIT', amount, reason: `بازگشت وجه به‌دلیل رد استرداد سفارش ${order.orderNumber}`, refId: storeId,
+        },
+      });
+    }
+
+    return { refund, rejected: true };
+  });
+
+  if (result.rejected) await logAdminActivity(actor.id, `رد استرداد درگاه پرداخت ${result.refund.id}`);
+  return result.refund;
+}
+
+/**
+ * New attempt for a rejected cancellation or surplus-capture refund. The
+ * rejected row is kept. Called through orders.service.js#retryRejectedRefund.
+ */
+async function retryCancellationRefund(refundId, idempotencyKey, actor) {
+  const storedKey = `refund-retry:${refundId}:${idempotencyKey.toLowerCase()}`;
+  const result = await prisma.$transaction(async (tx) => {
+    const source = await tx.paymentRefund.findUnique({ where: { id: refundId } });
+    // Lock the payment first, so concurrent retries run one after the other.
+    const locked = await lockPayment(tx, source.paymentId);
+    const replay = await tx.paymentRefund.findUnique({ where: { idempotencyKey: storedKey } });
+    if (replay) return { refund: replay, replayed: true };
+
+    if (source.status !== 'FAILED') throw ApiError.conflict('فقط استرداد ردشده قابل درخواست مجدد است');
+    if (locked.count !== 1) throw ApiError.conflict('فقط پرداخت موفق قابل استرداد است');
+    const payment = await tx.payment.findUnique({ where: { id: source.paymentId } });
+    const outstanding = new Prisma.Decimal(payment.amount).minus(await sumProcessedRefunds(tx, payment.id));
+    if (new Prisma.Decimal(source.amount).greaterThan(outstanding)) {
+      throw ApiError.conflict('مبلغ استرداد از مبلغ باقیمانده بیشتر است');
+    }
+
+    const refund = await refundGateway(payment.id, source.amount, storedKey, actor, 'PRE_DELIVERY_CANCELLATION', tx);
+    return { refund, replayed: false };
+  });
+
+  if (!result.replayed) await logAdminActivity(actor.id, `درخواست مجدد استرداد ${refundId}`);
+  return result.refund;
+}
+
 module.exports = {
-  pay, confirmGateway, getWallet, listAll, refundWallet, refundGateway, markGatewayRefundProcessed,
+  pay, confirmGateway, getWallet, listAll, refundWallet, refundGateway, markGatewayRefundProcessed, rejectGatewayRefund, retryCancellationRefund,
 };
