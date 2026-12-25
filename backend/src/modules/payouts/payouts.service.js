@@ -8,6 +8,9 @@ const { logAdminActivity } = require('../admin/admin.service');
 const { getOutstandingLiabilityTotal } = require('../payout-liabilities/payout-liabilities.service');
 const { postPayoutReserve, postPayoutRelease, postPayoutProcessed } = require('../ledger/ledger.service');
 const { getSellerAvailableFunds } = require('../ledger/seller-funds');
+const { findReservationProblem } = require('../ledger/payout-reservation');
+const { LEDGER_CURRENCY, PLATFORM_LEDGER_OWNER_ID } = require('../ledger/ledger.constants');
+const { runSerializable } = require('../../utils/serializable');
 
 // Persian labels for PayoutStatus, mirroring orders.service.js's
 // STATUS_LABELS convention — used only to render the invalid-transition
@@ -53,7 +56,8 @@ function assertIdempotentOrThrowInvalidTransition(payoutRequest, toState) {
  * pattern as PaymentRefund.idempotencyKey — see
  * payments.service.js#refundWallet). A second call with the same key is a
  * pure no-op: it returns the existing row without reserving the amount
- * again or inserting a duplicate. This is what stops a retried/
+ * again or inserting a duplicate. The same key with a different seller,
+ * amount or bank destination is a 409 (see replayOrConflict). This is what stops a retried/
  * double-submitted withdrawal request from double-reserving a seller's
  * balance. Callers may supply their own key (e.g. a client-generated UUID
  * tied to one logical "withdraw" button press); one is generated
@@ -110,14 +114,27 @@ function assertIdempotentOrThrowInvalidTransition(payoutRequest, toState) {
 // duplicates are never retried (see the catch block below).
 const P2034_MAX_ATTEMPTS = 3;
 
+/**
+ * The stored payout for this idempotency key, only if this is the same request:
+ * same seller, amount and bank destination. Anything else is a 409.
+ */
+function replayOrConflict(existing, sellerId, payload) {
+  const sameRequest = existing.sellerId === sellerId
+    && new Prisma.Decimal(existing.amount).equals(payload.amount)
+    && existing.bankAccountHolder === payload.bankAccountHolder
+    && existing.bankIban === payload.bankIban
+    && (existing.bankCardNumber || null) === (payload.bankCardNumber || null)
+    && (existing.bankName || null) === (payload.bankName || null);
+  if (!sameRequest) throw ApiError.conflict('کلید idempotency قبلاً برای درخواست دیگری استفاده شده است');
+  return existing;
+}
+
 async function createPayout(sellerId, payload, actor) {
   const idempotencyKey = payload.idempotencyKey || crypto.randomUUID();
 
   const existing = await prisma.payoutRequest.findUnique({ where: { idempotencyKey } });
-  if (existing) {
-    if (existing.sellerId !== sellerId) throw ApiError.conflict('کلید idempotency قبلاً برای درخواست دیگری استفاده شده است');
-    return existing; // Idempotent replay — no second reservation, no duplicate row.
-  }
+  // Idempotent replay — no second reservation, no duplicate row.
+  if (existing) return replayOrConflict(existing, sellerId, payload);
 
   // RC-B: the entire transaction is retried from scratch on P2034 — never
   // just a part of it. Each attempt is a brand-new prisma.$transaction
@@ -210,10 +227,7 @@ async function createPayout(sellerId, payload, actor) {
       if (err.code === 'P2002' && err.meta?.target?.includes('idempotencyKey')) {
         // eslint-disable-next-line no-await-in-loop
         const winner = await prisma.payoutRequest.findUnique({ where: { idempotencyKey } });
-        if (winner) {
-          if (winner.sellerId !== sellerId) throw ApiError.conflict('کلید idempotency قبلاً برای درخواست دیگری استفاده شده است');
-          return winner;
-        }
+        if (winner) return replayOrConflict(winner, sellerId, payload);
       }
       // Serializable conflict (Prisma P2034) — this request lost a race with
       // another concurrent operation touching the same seller's wallet
@@ -277,43 +291,50 @@ async function listAll({
 }
 
 /**
- * Credits `amount` back to a seller's wallet, releasing a reservation made
- * by createPayout. Shared by reject() and markFailed() — the only two
- * transitions in the Phase 5 state machine that return money. Same atomic
- * conditional updateMany pattern as every other wallet credit in this
- * codebase (settleDeliveredOrder, payments.service.js#refundWallet). Must
- * be called from INSIDE the caller's transaction (`tx`) so the wallet
- * credit and the status transition commit or roll back together.
+ * Fails closed unless the payout's Ledger reservation is valid and still open,
+ * and PAYOUT_CLEARING holds enough to close it. A payout that fails this stays
+ * as it is for manual review: nothing is credited, posted or reconstructed.
+ */
+async function assertValidReservation(tx, payoutRequest) {
+  let problem = await findReservationProblem(tx, payoutRequest);
+  if (!problem) {
+    const clearing = await tx.account.findUnique({
+      where: {
+        ownerType_ownerId_currency: { ownerType: 'PAYOUT_CLEARING', ownerId: PLATFORM_LEDGER_OWNER_ID, currency: LEDGER_CURRENCY },
+      },
+    });
+    if (!clearing || new Prisma.Decimal(clearing.balance).lessThan(payoutRequest.amount)) problem = 'CLEARING_BALANCE_TOO_LOW';
+  }
+  if (problem) {
+    logger.warn(`Payout ${payoutRequest.id}: reservation not usable (${problem}); left ${payoutRequest.status} for manual review`);
+    throw ApiError.conflict('رزرو دفتر کل این درخواست برداشت معتبر نیست؛ نیاز به بررسی دستی دارد');
+  }
+}
+
+/**
+ * Credits `amount` back to a seller's wallet, releasing a reservation made by
+ * createPayout. Used only by rejectPayout, BEFORE any approval, so no bank
+ * transfer has been authorized. Must be called from INSIDE the caller's
+ * transaction (`tx`) so the wallet credit and the status transition commit or
+ * roll back together.
  */
 async function releaseReservation(tx, payoutRequest, reason) {
+  await assertValidReservation(tx, payoutRequest);
+
   const credited = await tx.wallet.updateMany({
     where: { userId: payoutRequest.sellerId },
     data: { balance: { increment: payoutRequest.amount } },
   });
   if (credited.count !== 1) throw ApiError.internal('کیف پول فروشنده برای بازگشت وجه یافت نشد');
 
-  // Ledger — PAYOUT_RELEASE: mirrors the wallet credit above exactly, in
-  // the SAME transaction. Shared by both rejectPayout and markFailed
-  // since they both call this one function — no duplicate Ledger call in
-  // either caller. eventId = the SAME PayoutRequest.id used at reserve
-  // time (see ledger.service.js#postPayoutRelease's own doc).
-  // A payout that was never reserved in the Ledger (older than the Ledger) has
-  // nothing to release there: posting would create SELLER_WALLET funds that no
-  // Journal ever took out. The wallet credit stands and reconciliation reports
-  // the difference.
-  const reserve = await tx.journal.findUnique({
-    where: { eventType_eventId: { eventType: 'PAYOUT_RESERVE', eventId: payoutRequest.id } },
+  // Ledger — PAYOUT_RELEASE: mirrors the wallet credit above, same transaction,
+  // eventId = the SAME PayoutRequest.id used at reserve time.
+  await postPayoutRelease(tx, {
+    eventId: payoutRequest.id,
+    actorId: null,
+    sellerId: payoutRequest.sellerId,
+    amount: payoutRequest.amount,
   });
-  if (reserve) {
-    await postPayoutRelease(tx, {
-      eventId: payoutRequest.id,
-      actorId: null,
-      sellerId: payoutRequest.sellerId,
-      amount: payoutRequest.amount,
-    });
-  } else {
-    logger.warn(`Payout ${payoutRequest.id} has no PAYOUT_RESERVE journal; released without a Ledger posting`);
-  }
 
   const wallet = await tx.wallet.findUnique({ where: { userId: payoutRequest.sellerId } });
   await tx.walletTransaction.create({
@@ -329,8 +350,8 @@ async function releaseReservation(tx, payoutRequest, reason) {
 
 /**
  * REQUESTED -> APPROVED. No wallet movement — the amount was already
- * reserved (debited) at REQUESTED time and stays reserved until either
- * PROCESSED (money genuinely leaves) or FAILED (returned).
+ * reserved (debited) at REQUESTED time and, once approved, stays reserved
+ * until PROCESSED (money genuinely leaves). See markFailed.
  *
  * Atomic claim (updateMany REQUESTED -> APPROVED): a second concurrent/
  * retried call for the same id sees claim.count === 0. Phase 5 Fix #3:
@@ -342,30 +363,28 @@ async function releaseReservation(tx, payoutRequest, reason) {
  * instead of the old silent 200 no-op.
  */
 async function approvePayout(id, actor) {
-  let claimed;
-  try {
-    claimed = await prisma.$transaction(async (tx) => {
-      // A request reserved before the seller-funds check existed may rest on
-      // customer money: approve only if it was reserved in the Ledger and the
-      // seller account is not overdrawn. Otherwise it stays REQUESTED.
-      const pending = await tx.payoutRequest.findUnique({ where: { id } });
-      if (pending?.status === 'REQUESTED') {
-        const reserve = await tx.journal.findUnique({
-          where: { eventType_eventId: { eventType: 'PAYOUT_RESERVE', eventId: id } },
-        });
-        if (!reserve || (await getSellerAvailableFunds(tx, pending.sellerId)).lessThan(0)) {
-          throw ApiError.conflict('منشأ وجه این درخواست برداشت قابل تأیید نیست؛ نیاز به بررسی دستی دارد');
-        }
+  const claimed = await runSerializable(async (tx) => {
+    // Approval authorizes the bank transfer: the reservation must be valid, and
+    // the seller's Ledger funds left after it must still cover every
+    // OUTSTANDING liability (createPayout's cap, re-checked because a refund may
+    // have added one since). Wallet.balance is not proof. Otherwise the payout
+    // stays REQUESTED.
+    const pending = await tx.payoutRequest.findUnique({ where: { id } });
+    if (pending?.status === 'REQUESTED') {
+      await assertValidReservation(tx, pending);
+      const remaining = await getSellerAvailableFunds(tx, pending.sellerId);
+      if (remaining.lessThan(0)) {
+        throw ApiError.conflict('منشأ وجه این درخواست برداشت قابل تأیید نیست؛ نیاز به بررسی دستی دارد');
       }
-      return tx.payoutRequest.updateMany({
-        where: { id, status: 'REQUESTED' },
-        data: { status: 'APPROVED', approvedById: actor.id, approvedAt: new Date() },
-      });
-    }, { isolationLevel: 'Serializable' });
-  } catch (err) {
-    if (err.code === 'P2034') throw ApiError.conflict('درخواست دیگری هم‌زمان در حال انجام است؛ لطفاً دوباره تلاش کنید');
-    throw err;
-  }
+      if (remaining.lessThan(await getOutstandingLiabilityTotal(tx, pending.sellerId))) {
+        throw ApiError.conflict('موجودی فروشنده بدهی‌های معوق او را پوشش نمی‌دهد؛ این درخواست برداشت قابل تأیید نیست');
+      }
+    }
+    return tx.payoutRequest.updateMany({
+      where: { id, status: 'REQUESTED' },
+      data: { status: 'APPROVED', approvedById: actor.id, approvedAt: new Date() },
+    });
+  });
 
   const payoutRequest = await prisma.payoutRequest.findUnique({ where: { id } });
   if (!payoutRequest) throw ApiError.notFound('درخواست برداشت یافت نشد');
@@ -396,7 +415,7 @@ async function approvePayout(id, actor) {
  * a silent 200.
  */
 async function rejectPayout(id, reason, actor) {
-  const result = await prisma.$transaction(async (tx) => {
+  const result = await runSerializable(async (tx) => {
     const claimed = await tx.payoutRequest.updateMany({
       where: { id, status: 'REQUESTED' },
       data: {
@@ -430,7 +449,13 @@ async function rejectPayout(id, reason, actor) {
  * via assertIdempotentOrThrowInvalidTransition (Phase 5 Fix #3).
  */
 async function markProcessed(id, actor) {
-  const payoutRequest = await prisma.$transaction(async (tx) => {
+  const payoutRequest = await runSerializable(async (tx) => {
+    // Checked before the claim, which would otherwise be part of what is judged.
+    // No overdraft check here: this records a transfer that already happened,
+    // and gives the seller nothing.
+    const approved = await tx.payoutRequest.findUnique({ where: { id } });
+    if (approved?.status === 'APPROVED') await assertValidReservation(tx, approved);
+
     const claimed = await tx.payoutRequest.updateMany({
       where: { id, status: 'APPROVED' },
       data: { status: 'PROCESSED', processedById: actor.id, processedAt: new Date() },
@@ -464,78 +489,28 @@ async function markProcessed(id, actor) {
 }
 
 /**
- * APPROVED -> FAILED. Intentionally a separate endpoint/transition from
- * REQUESTED -> REJECTED (see Phase 5 spec) since it represents a different
- * real-world event: the transfer was already approved and attempted
- * off-platform but did not go through (bad bank details, bank-side
- * rejection, ...), rather than an admin declining the request up front.
- * Returns the reserved amount to the wallet, same as rejectPayout — see
- * there for the atomicity/idempotency rationale. A claim miss is resolved
- * via assertIdempotentOrThrowInvalidTransition (Phase 5 Fix #3): duplicate
- * retry on an already-FAILED row is idempotent (no second credit); any
- * other current status is an invalid transition and raises an explicit
- * error.
+ * APPROVED -> FAILED is closed: it never writes anything.
  *
- * RC-A: `failureReason` is optional at the route/validation layer (see
- * payouts.validation.js#markFailedPayoutSchema) so that a request with an
- * empty body can always reach this function instead of being stopped by
- * a 400 before the state machine ever runs. Two branches:
+ * An APPROVED payout may or may not have been transferred: an admin transfers
+ * off-platform after approval, and no stored field records an attempt, a bank
+ * reference or a bank result. Releasing the reservation could pay the seller
+ * twice, so the payout stays APPROVED, with its reservation, for manual review.
+ * If the transfer did happen, markProcessed records it.
  *
- *  - A non-empty `failureReason` IS provided: attempt the real atomic
- *    claim (APPROVED -> FAILED), exactly as before — same claim/idempotent/
- *    invalid-transition handling as every other transition in this file.
- *  - No `failureReason` (or blank): NEVER attempt the claim/write — a
- *    missing reason must not silently transition the row. Instead, read
- *    the current status (no side effect either way) and let it decide:
- *      - APPROVED: this WOULD be a genuine transition, but the mandatory
- *        reason is missing -> 400, nothing is written.
- *      - anything else (FAILED / REJECTED / PROCESSED / REQUESTED): same
- *        idempotent-retry-or-invalid-transition resolution as the other
- *        branch would have produced (an empty-body FAILED->FAILED retry
- *        never needed to write failureReason again anyway, and an
- *        invalid-transition call was never going to reach the write).
+ * A retry on an already-FAILED row stays an idempotent no-op; every other
+ * status is an invalid transition. A missing reason on an APPROVED row is still
+ * a 400.
  */
 async function markFailed(id, failureReason, actor) {
-  const hasReason = typeof failureReason === 'string' && failureReason.trim().length > 0;
-
-  const result = await prisma.$transaction(async (tx) => {
-    if (hasReason) {
-      const claimed = await tx.payoutRequest.updateMany({
-        where: { id, status: 'APPROVED' },
-        data: { status: 'FAILED', failureReason },
-      });
-
-      const payoutRequest = await tx.payoutRequest.findUnique({ where: { id } });
-      if (!payoutRequest) throw ApiError.notFound('درخواست برداشت یافت نشد');
-      if (claimed.count === 0) {
-        assertIdempotentOrThrowInvalidTransition(payoutRequest, 'FAILED');
-        return payoutRequest; // Idempotent replay — already FAILED, no second credit.
-      }
-
-      await releaseReservation(tx, payoutRequest, `بازگشت وجه برداشت ناموفق ${payoutRequest.id}`);
-      return payoutRequest;
-    }
-
-    // No reason provided — read-only, never claims/writes.
-    const payoutRequest = await tx.payoutRequest.findUnique({ where: { id } });
-    if (!payoutRequest) throw ApiError.notFound('درخواست برداشت یافت نشد');
-    if (payoutRequest.status === 'APPROVED') {
-      // Genuine APPROVED -> FAILED transition requested, but the
-      // mandatory reason is missing. Nothing was written.
-      throw ApiError.badRequest('دلیل شکست الزامی است');
-    }
-    // Either idempotent retry (already FAILED, 200/no-op) or invalid
-    // transition (REJECTED/PROCESSED/REQUESTED, 409) — same helper as
-    // every other transition, no wallet/ledger side effect in this branch.
-    assertIdempotentOrThrowInvalidTransition(payoutRequest, 'FAILED');
-    return payoutRequest;
-  });
-
-  await logAdminActivity(actor.id, `ثبت شکست واریز درخواست برداشت ${result.id}`);
-  await pushNotification({
-    icon: 'i-wallet', text: 'واریز درخواست برداشت وجه شما ناموفق بود و مبلغ به کیف پول شما بازگشت', scope: 'USER', targetUserId: result.sellerId,
-  });
-  return result;
+  const payoutRequest = await prisma.payoutRequest.findUnique({ where: { id } });
+  if (!payoutRequest) throw ApiError.notFound('درخواست برداشت یافت نشد');
+  if (payoutRequest.status === 'APPROVED') {
+    if (typeof failureReason !== 'string' || !failureReason.trim()) throw ApiError.badRequest('دلیل شکست الزامی است');
+    logger.warn(`Payout ${id}: mark-failed by ${actor.id} refused; bank transfer status cannot be established`);
+    throw ApiError.conflict('وضعیت واریز بانکی این درخواست قابل احراز نیست؛ مبلغ آزاد نمی‌شود و نیاز به بررسی دستی دارد');
+  }
+  assertIdempotentOrThrowInvalidTransition(payoutRequest, 'FAILED');
+  return payoutRequest;
 }
 
 module.exports = {

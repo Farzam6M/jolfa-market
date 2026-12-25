@@ -11,6 +11,24 @@ the operational source of truth. Ambiguous (role-changed), no-signal,
 negative-balance, and accounts with pre-existing non-`OPENING_BALANCE`
 Ledger activity are skipped and reported, never guessed at.
 
+## Unresolved-activity blockers
+
+A wallet is also skipped (no account, no journal) when any of these applies.
+Each is listed under `unresolvedActivitySkipped[].blockers`:
+
+| Blocker | Meaning |
+| --- | --- |
+| `WALLET_CHANGED_SINCE_CUTOVER` | Balance or history differs from the cutover snapshot |
+| `WALLET_BALANCE_NOT_EXPLAINED_BY_HISTORY` | `WalletTransaction` rows do not add up to the balance |
+| `WALLET_HISTORY_NOT_ATTRIBUTABLE` | A history row is not clearly this side's |
+| `IDENTITY_CHANGED_OR_UNPROVEN` | Store/order signals no longer give the same owner type |
+| `PENDING_GATEWAY_REFUND` | A refund of this user or seller is still `REQUESTED` |
+| `OPEN_PAYOUT_WITHOUT_VALID_RESERVATION` | An open payout has no valid `PAYOUT_RESERVE` |
+| `WALLET_NOT_FOUND` | The wallet no longer exists |
+
+The preflight runs the same checks except the comparison with a cutover
+snapshot. Run the migration with the application's financial writes paused.
+
 ## It is NOT a Prisma migration
 
 It is a standalone Node script under `backend/scripts/`. `prisma migrate
@@ -66,8 +84,8 @@ and confirm:
 - `totals.posted` + `totals.alreadyPosted` + the `totals.skipped.*` counts
   together account for `walletsConsidered`
 
-`totals.skipped.ambiguous`, `.noSignal`, and `.existingLedgerActivity`
-being non-zero is expected and not a failure — those are the documented,
+`totals.skipped.ambiguous`, `.noSignal`, `.existingLedgerActivity` and
+`.unresolvedActivity` being non-zero is expected and not a failure — those are the documented,
 intentional P2.5 deferrals (see the script's own header comment).
 
 ## Idempotent re-execution

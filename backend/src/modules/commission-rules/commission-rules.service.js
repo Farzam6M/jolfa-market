@@ -120,6 +120,15 @@ function pickBest(candidates) {
 }
 
 /**
+ * Every active rule, read by ONE query and therefore from one database
+ * snapshot, also at Read Committed. A caller resolving several lines loads this
+ * once, so a concurrent rule change cannot give the lines different rule sets.
+ */
+function loadActiveCommissionRules(db = prisma) {
+  return db.commissionRule.findMany({ where: { isActive: true } });
+}
+
+/**
  * Resolves the single applicable CommissionRule for an order line, per the
  * priority ordering documented above. Returns the winning rule's `rate`
  * (a Prisma Decimal) together with the rule itself, so callers that need to
@@ -129,51 +138,36 @@ function pickBest(candidates) {
  * @param {string|null|undefined} sellerId   Store.id — the seller/store this order line belongs to.
  * @param {string|null|undefined} categoryId Category.id — the product's category.
  * @param {Date} now
+ * @param {object[]} [activeRules] Result of loadActiveCommissionRules; loaded
+ *   here when omitted.
  */
-async function resolveCommissionRate(sellerId, categoryId, now = new Date()) {
-  // 1. CAMPAIGN — active, in-window, and (unscoped OR matching this seller/category).
-  // Built conditionally rather than passing `sellerId: sellerId || undefined`
-  // directly into the OR array — Prisma silently drops `undefined`-valued
-  // keys, which would turn that OR branch into `{}` (an always-true match),
-  // defeating the "must match this exact seller/category, or be unscoped"
-  // filter entirely when no sellerId/categoryId is given.
-  const sellerOr = sellerId ? [{ sellerId: null }, { sellerId }] : [{ sellerId: null }];
-  const categoryOr = categoryId ? [{ categoryId: null }, { categoryId }] : [{ categoryId: null }];
-  const campaignCandidates = await prisma.commissionRule.findMany({
-    where: {
-      scope: 'CAMPAIGN',
-      isActive: true,
-      campaignStartAt: { lte: now },
-      campaignEndAt: { gte: now },
-      AND: [{ OR: sellerOr }, { OR: categoryOr }],
-    },
-  });
+async function resolveCommissionRate(sellerId, categoryId, now = new Date(), activeRules = null) {
+  const rules = activeRules || await loadActiveCommissionRules();
+
+  // 1. CAMPAIGN — in-window, and (unscoped OR matching this seller/category).
+  // A rule scoped to a seller or category never matches when none is given.
+  const campaignCandidates = rules.filter((r) => r.scope === 'CAMPAIGN'
+    && r.campaignStartAt && r.campaignStartAt <= now
+    && r.campaignEndAt && r.campaignEndAt >= now
+    && (r.sellerId === null || (!!sellerId && r.sellerId === sellerId))
+    && (r.categoryId === null || (!!categoryId && r.categoryId === categoryId)));
   const campaignWinner = campaignCandidates.length ? pickBestCampaign(campaignCandidates, sellerId, categoryId) : null;
   if (campaignWinner) return { rule: campaignWinner, rate: campaignWinner.rate };
 
   // 2. SELLER
   if (sellerId) {
-    const sellerCandidates = await prisma.commissionRule.findMany({
-      where: { scope: 'SELLER', isActive: true, sellerId },
-    });
-    const sellerWinner = pickBest(sellerCandidates);
+    const sellerWinner = pickBest(rules.filter((r) => r.scope === 'SELLER' && r.sellerId === sellerId));
     if (sellerWinner) return { rule: sellerWinner, rate: sellerWinner.rate };
   }
 
   // 3. CATEGORY
   if (categoryId) {
-    const categoryCandidates = await prisma.commissionRule.findMany({
-      where: { scope: 'CATEGORY', isActive: true, categoryId },
-    });
-    const categoryWinner = pickBest(categoryCandidates);
+    const categoryWinner = pickBest(rules.filter((r) => r.scope === 'CATEGORY' && r.categoryId === categoryId));
     if (categoryWinner) return { rule: categoryWinner, rate: categoryWinner.rate };
   }
 
   // 4. GLOBAL — must always resolve; a missing active GLOBAL rule is a data-integrity bug.
-  const globalCandidates = await prisma.commissionRule.findMany({
-    where: { scope: 'GLOBAL', isActive: true },
-  });
-  const globalWinner = pickBest(globalCandidates);
+  const globalWinner = pickBest(rules.filter((r) => r.scope === 'GLOBAL'));
   if (!globalWinner) throw ApiError.internal('هیچ قانون کمیسیون سراسری فعالی یافت نشد');
   return { rule: globalWinner, rate: globalWinner.rate };
 }
@@ -425,6 +419,6 @@ async function remove(id, actor) {
 }
 
 module.exports = {
-  list, create, update, remove, resolveCommissionRate, assertValidCombo, assertNotRemovingLastActiveGlobal,
+  list, create, update, remove, resolveCommissionRate, loadActiveCommissionRules, assertValidCombo, assertNotRemovingLastActiveGlobal,
   COMMISSION_RULE_ACTION_CODES,
 };

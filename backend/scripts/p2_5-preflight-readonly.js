@@ -53,7 +53,7 @@
  */
 
 const { prisma } = require('../src/config/database');
-const { classifyOwnerType } = require('./p2_5-opening-balance-migration');
+const { classifyOwnerType, findOpeningBlockers } = require('./p2_5-opening-balance-migration');
 const { PLATFORM_LEDGER_OWNER_ID, LEDGER_CURRENCY } = require('../src/modules/ledger/ledger.constants');
 const { getSafeDatabaseTarget, writeEvidenceReport } = require('./lib/evidence-report');
 
@@ -119,7 +119,9 @@ async function main() {
     platformCash: {
       exists: false, accountId: null, ownerType: 'PLATFORM_CASH', ownerId: PLATFORM_LEDGER_OWNER_ID, currency: LEDGER_CURRENCY, balance: null, journalCount: 0, ledgerEntryCount: 0,
     },
-    reconciliation: { safeCandidates: 0, existingActivityDeferred: 0, alreadyPosted: 0 },
+    reconciliation: {
+      safeCandidates: 0, existingActivityDeferred: 0, unresolvedActivityDeferred: 0, alreadyPosted: 0,
+    },
     ambiguousWallets: [],
     noSignalWallets: [],
     negativeBalanceWallets: [],
@@ -256,6 +258,19 @@ async function main() {
       report.targetAccounts.missing += 1;
     }
 
+    // Same read-only blocker checks as the migration. "Changed since cutover"
+    // can only be judged by the real run.
+    // eslint-disable-next-line no-await-in-loop
+    const blockers = await findOpeningBlockers(prisma, { userId: wallet.userId, ownerType, amount: wallet.balance });
+    if (blockers.length) {
+      row.status = 'DEFER_UNRESOLVED_ACTIVITY';
+      row.blockers = blockers;
+      report.reconciliation.unresolvedActivityDeferred += 1;
+      report.perWallet.push(row);
+      // eslint-disable-next-line no-continue
+      continue;
+    }
+
     row.status = 'SAFE_CANDIDATE';
     report.reconciliation.safeCandidates += 1;
     report.perWallet.push(row);
@@ -306,7 +321,7 @@ async function main() {
   process.stderr.write(`  Existing Ledger activity: accountsWithActivity=${report.existingLedgerActivity.accountsWithActivity} accountsWithoutActivity=${report.existingLedgerActivity.accountsWithoutActivity}\n`);
   process.stderr.write(`  Already posted OPENING_BALANCE: ${report.alreadyPostedOpeningBalance}\n`);
   process.stderr.write(`  PLATFORM_CASH: exists=${report.platformCash.exists} balance=${report.platformCash.balance} ledgerEntryCount=${report.platformCash.ledgerEntryCount}\n`);
-  process.stderr.write(`  Reconciliation: safeCandidates=${report.reconciliation.safeCandidates} existingActivityDeferred=${report.reconciliation.existingActivityDeferred} alreadyPosted=${report.reconciliation.alreadyPosted}\n`);
+  process.stderr.write(`  Reconciliation: safeCandidates=${report.reconciliation.safeCandidates} existingActivityDeferred=${report.reconciliation.existingActivityDeferred} unresolvedActivityDeferred=${report.reconciliation.unresolvedActivityDeferred} alreadyPosted=${report.reconciliation.alreadyPosted}\n`);
   process.stderr.write(`  AMBIGUOUS wallets: ${report.ambiguousWallets.length} | NO_SIGNAL wallets: ${report.noSignalWallets.length} | negative-balance wallets: ${report.negativeBalanceWallets.length}\n`);
 }
 

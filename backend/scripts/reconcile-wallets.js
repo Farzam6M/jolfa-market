@@ -2,7 +2,8 @@
  * Wallet / Ledger reconciliation — READ-ONLY. Reports, never repairs.
  *
  * Run from backend/:  node scripts/reconcile-wallets.js
- * Prints JSON. Exit code: 0 no findings, 1 findings, 2 the check itself failed.
+ * Prints JSON. Exit code: 0 clean, 1 findings or
+ * manual review items, 2 the check itself failed.
  *
  * CUSTOMER_WALLET and SELLER_WALLET are reconciled separately; their balances
  * are never added together. The schema has one Wallet per user, so each
@@ -14,9 +15,15 @@
  * wallet but posts its Journal on confirmation; it is added back to the seller
  * history before comparing.
  *
- * `findings` need action. `info` is context: records older than the first live
- * Journal, legacy refunds without an origin, and gateway payments recorded
- * without provider verification.
+ * Timestamps cannot show whether a movement is inside an opening balance, so
+ * opened wallets and accounts are compared with their whole history. If that
+ * does not match, the difference goes to `manualReview`: which rows the opening
+ * covers is not guessed, and no money is assigned to either side.
+ *
+ * `findings` need action. `manualReview` needs a person to establish what
+ * happened. `info` is context: records older than the first live Journal, legacy
+ * refunds without an origin, and gateway payments recorded without provider
+ * verification.
  *
  * Loads whole tables into memory: meant for the current data volume.
  */
@@ -50,6 +57,7 @@ async function reconcile(tx) {
 
   const findings = [];
   const info = [];
+  const manualReview = [];
   const report = (list, type, details) => list.push({ type, ...details });
 
   const accountById = byId(accounts);
@@ -240,37 +248,31 @@ async function reconcile(tx) {
     }
   });
 
-  // An opening balance replaces this wallet's history up to its cutover.
+  // With an opening balance, a mismatch may be a gap the opening covered or a
+  // new unexplained movement: not decidable here.
   wallets.forEach((w) => {
-    const openings = accounts
-      .filter((a) => a.ownerId === w.userId && (a.ownerType === CUSTOMER || a.ownerType === SELLER))
-      .map((a) => ({ account: a, journal: journal('OPENING_BALANCE', `OPENING_BALANCE:${a.id}`) }))
-      .filter((o) => o.journal);
-    let total = walletNet.get(w.id) || D(0);
+    const openings = accounts.filter((a) => a.ownerId === w.userId
+      && (a.ownerType === CUSTOMER || a.ownerType === SELLER)
+      && journal('OPENING_BALANCE', `OPENING_BALANCE:${a.id}`));
     if (openings.length > 1) report(findings, 'MULTIPLE_OPENING_BALANCES', { userId: w.userId });
-    if (openings.length === 1) {
-      const [{ account, journal: opening }] = openings;
-      total = history.filter((t) => t.walletId === w.id && t.createdAt > opening.createdAt)
-        .reduce((sum, t) => sum.plus(signed(t.type, t.amount)), legs(opening, account.ownerType, w.userId));
-    }
-    if (!D(w.balance).equals(total)) {
-      report(findings, 'WALLET_BALANCE_NOT_EXPLAINED_BY_HISTORY', {
-        userId: w.userId, balance: D(w.balance).toString(), history: total.toString(),
-      });
-    }
+    const total = walletNet.get(w.id) || D(0);
+    if (D(w.balance).equals(total)) return;
+    const details = { userId: w.userId, balance: D(w.balance).toString(), history: total.toString() };
+    if (openings.length) report(manualReview, 'OPENED_WALLET_HISTORY_MISMATCH', details);
+    else report(findings, 'WALLET_BALANCE_NOT_EXPLAINED_BY_HISTORY', details);
   });
 
   // Amounts debited from seller wallets that are not journalled yet.
-  const pending = []; // { sellerId, amount, createdAt }
+  const pending = []; // { sellerId, amount }
   refunds.forEach((r) => {
     if (r.status !== 'REQUESTED' || r.origin !== 'POST_DELIVERY_REFUND') return;
     r.reversals.forEach((reversal) => {
       const sellerId = stores.get(settlements.get(reversal.settlementId)?.storeId)?.sellerId;
-      if (sellerId) pending.push({ sellerId, amount: D(reversal.refundedSellerEarning), createdAt: r.createdAt });
+      if (sellerId) pending.push({ sellerId, amount: D(reversal.refundedSellerEarning) });
       else report(findings, 'INCOMPLETE_RELATION', { reversalId: reversal.id });
     });
     r.liabilities.forEach((l) => pending.push({
-      sellerId: l.sellerId, amount: D(l.originalAmount ?? l.amount).negated(), createdAt: r.createdAt,
+      sellerId: l.sellerId, amount: D(l.originalAmount ?? l.amount).negated(),
     }));
   });
 
@@ -294,36 +296,35 @@ async function reconcile(tx) {
     const [side, userId] = key.split(':');
     const account = walletAccounts.get(key);
     const opening = account && journal('OPENING_BALANCE', `OPENING_BALANCE:${account.id}`);
-    // The opening balance stands for all history up to the cutover.
-    const after = (at) => !opening || at > opening.createdAt;
-    let expected = opening ? legs(opening, side, userId) : D(0);
-    (sideRows.get(key) || []).filter((row) => after(row.createdAt))
-      .forEach((row) => { expected = expected.plus(signed(row.type, row.amount)); });
+    // Whole history, also for an opened account (see the header).
+    let expected = D(0);
+    (sideRows.get(key) || []).forEach((row) => { expected = expected.plus(signed(row.type, row.amount)); });
     if (side === SELLER) {
-      pending.filter((p) => p.sellerId === userId && after(p.createdAt))
-        .forEach((p) => { expected = expected.plus(p.amount); });
+      pending.filter((p) => p.sellerId === userId).forEach((p) => { expected = expected.plus(p.amount); });
     }
     const ledger = account ? D(account.balance) : D(0);
     if (!ledger.equals(expected)) {
-      report(findings, 'WALLET_ACCOUNT_DRIFT', {
+      const details = {
         ownerType: side, userId, ledger: ledger.toString(), fromHistory: expected.toString(),
-      });
+      };
+      if (opening) report(manualReview, 'OPENED_ACCOUNT_HISTORY_MISMATCH', details);
+      else report(findings, 'WALLET_ACCOUNT_DRIFT', details);
     }
   });
 
-  return { findings, info };
+  return { findings, manualReview, info };
 }
 
 async function main() {
-  const { findings, info } = await prisma.$transaction(async (tx) => {
+  const { findings, manualReview, info } = await prisma.$transaction(async (tx) => {
     // The database itself rejects any write from here on.
     await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY');
     return reconcile(tx);
     // One snapshot for every query, so money moving meanwhile is not drift.
   }, { isolationLevel: 'RepeatableRead', timeout: 120000 });
 
-  const clean = findings.length === 0;
-  process.stdout.write(`${JSON.stringify({ generatedAt: new Date().toISOString(), clean, findings, info }, null, 2)}\n`);
+  const clean = findings.length === 0 && manualReview.length === 0;
+  process.stdout.write(`${JSON.stringify({ generatedAt: new Date().toISOString(), clean, findings, manualReview, info }, null, 2)}\n`);
   process.exitCode = clean ? 0 : 1;
 }
 

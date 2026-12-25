@@ -63,6 +63,13 @@
  *     remains the operational source of truth after this script runs.
  *   - Does not run, write, or invoke tests.
  *
+ * BLOCKERS — a wallet with unresolved activity is skipped, with every reason
+ * listed, and no account is created for it (see findOpeningBlockers):
+ * changed or new history since the cutover, a balance its WalletTransaction
+ * history does not explain, history that is not clearly this side's, a changed
+ * identity, a REQUESTED gateway refund, or an open payout without a valid
+ * reservation. Existing opening journals are never touched.
+ *
  * ============================================================================
  * IDENTITY RESOLUTION (no guessing — P2.5 spec §3, §11, §13)
  * ============================================================================
@@ -172,6 +179,8 @@ const { Prisma } = require('@prisma/client');
 const { getOrCreateAccount, postOpeningBalance } = require('../src/modules/ledger/ledger.service');
 const { PLATFORM_LEDGER_OWNER_ID, LEDGER_CURRENCY } = require('../src/modules/ledger/ledger.constants');
 const { getSafeDatabaseTarget, writeEvidenceReport } = require('./lib/evidence-report');
+const { findReservationProblem } = require('../src/modules/ledger/payout-reservation');
+const { runSerializable } = require('../src/utils/serializable');
 
 /**
  * Phase A — capture the fixed cutover snapshot.
@@ -186,6 +195,13 @@ async function captureCutoverSnapshot() {
       select: { id: true, userId: true, balance: true },
     });
 
+    // History size per wallet in this same snapshot, so that Phase B detects
+    // any later row whatever its timestamp says.
+    const historyCounts = new Map(
+      (await tx.walletTransaction.groupBy({ by: ['walletId'], _count: { _all: true } }))
+        .map((row) => [row.walletId, row._count._all]),
+    );
+
     const sellerUserIds = new Set(
       (await tx.store.findMany({ select: { sellerId: true } })).map((s) => s.sellerId),
     );
@@ -195,7 +211,9 @@ async function captureCutoverSnapshot() {
       (await tx.order.findMany({ distinct: ['userId'], select: { userId: true } })).map((o) => o.userId),
     );
 
-    return { cutoverAt, wallets, sellerUserIds, customerUserIds };
+    return {
+      cutoverAt, wallets, sellerUserIds, customerUserIds, historyCounts,
+    };
   }, {
     isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
   });
@@ -212,6 +230,84 @@ function classifyOwnerType(userId, sellerUserIds, customerUserIds) {
   if (hasStore) return 'SELLER_WALLET';
   if (hasCustomerOrder) return 'CUSTOMER_WALLET';
   return 'NO_SIGNAL';
+}
+
+/**
+ * History rows of `userId`'s wallet that do not clearly belong to `ownerType`.
+ */
+async function countForeignHistory(db, userId, ownerType, rows) {
+  const ids = [...new Set(rows.map((r) => r.refId).filter(Boolean))];
+  const own = { credit: new Set(), debit: new Set() };
+  const add = (set, list) => list.forEach((row) => set.add(row.id));
+  if (ownerType === 'CUSTOMER_WALLET') {
+    add(own.debit, await db.order.findMany({ where: { id: { in: ids }, userId }, select: { id: true } }));
+    add(own.credit, await db.payment.findMany({ where: { id: { in: ids }, order: { userId } }, select: { id: true } }));
+  } else {
+    const stores = await db.store.findMany({ where: { id: { in: ids }, sellerId: userId }, select: { id: true } });
+    const payouts = await db.payoutRequest.findMany({ where: { id: { in: ids }, sellerId: userId }, select: { id: true } });
+    [own.credit, own.debit].forEach((set) => { add(set, stores); add(set, payouts); });
+    add(own.debit, await db.sellerPayoutLiability.findMany({ where: { id: { in: ids }, sellerId: userId }, select: { id: true } }));
+    const settled = await db.orderItemSettlement.findMany({
+      where: { orderItemId: { in: ids }, store: { sellerId: userId } }, select: { orderItemId: true },
+    });
+    settled.forEach((s) => own.credit.add(s.orderItemId));
+  }
+  return rows.filter((r) => !(r.type === 'CREDIT' ? own.credit : own.debit).has(r.refId)).length;
+}
+
+/**
+ * Every reason why `amount` cannot safely become this user's opening balance.
+ * READ-ONLY (also used by the preflight). `cutoverAt` and `snapshotTxCount`
+ * are omitted when there is no earlier snapshot to compare with. Timestamps are
+ * only ever used here to block, never to allow.
+ */
+async function findOpeningBlockers(db, {
+  userId, ownerType, amount, cutoverAt, snapshotTxCount,
+}) {
+  const blockers = [];
+  const wallet = await db.wallet.findUnique({ where: { userId }, include: { transactions: true } });
+  if (!wallet) return ['WALLET_NOT_FOUND'];
+  const rows = wallet.transactions;
+  const captured = new Prisma.Decimal(amount);
+
+  if (!new Prisma.Decimal(wallet.balance).equals(captured)
+    || (snapshotTxCount !== undefined && rows.length !== snapshotTxCount)
+    || (cutoverAt && rows.some((r) => r.createdAt >= cutoverAt))) {
+    blockers.push('WALLET_CHANGED_SINCE_CUTOVER');
+  }
+
+  const explained = rows.reduce(
+    (sum, r) => (r.type === 'CREDIT' ? sum.plus(r.amount) : sum.minus(r.amount)), new Prisma.Decimal(0),
+  );
+  if (!explained.equals(captured)) blockers.push('WALLET_BALANCE_NOT_EXPLAINED_BY_HISTORY');
+  if (await countForeignHistory(db, userId, ownerType, rows)) blockers.push('WALLET_HISTORY_NOT_ATTRIBUTABLE');
+
+  const hasStore = await db.store.count({ where: { sellerId: userId } });
+  const hasOrder = await db.order.count({ where: { userId } });
+  if (classifyOwnerType(userId, new Set(hasStore ? [userId] : []), new Set(hasOrder ? [userId] : [])) !== ownerType) {
+    blockers.push('IDENTITY_CHANGED_OR_UNPROVEN');
+  }
+
+  const pendingRefunds = await db.paymentRefund.count({
+    where: {
+      status: 'REQUESTED',
+      OR: [{ order: { userId } }, { reversals: { some: { settlement: { store: { sellerId: userId } } } } }],
+    },
+  });
+  if (pendingRefunds) blockers.push('PENDING_GATEWAY_REFUND');
+
+  const openPayouts = await db.payoutRequest.findMany({
+    where: { sellerId: userId, status: { in: ['REQUESTED', 'APPROVED'] } },
+  });
+  // eslint-disable-next-line no-restricted-syntax
+  for (const payout of openPayouts) {
+    // eslint-disable-next-line no-await-in-loop
+    if (await findReservationProblem(db, payout)) {
+      blockers.push('OPEN_PAYOUT_WITHOUT_VALID_RESERVATION');
+      break;
+    }
+  }
+  return blockers;
 }
 
 /**
@@ -235,59 +331,48 @@ function classifyOwnerType(userId, sellerUserIds, customerUserIds) {
  * lookup just above) rather than misreported as a conflict.
  */
 async function postOpeningBalanceForWallet({
-  userId, ownerType, amount, cutoverAt,
+  userId, ownerType, amount, cutoverAt, snapshotTxCount,
 }) {
-  return prisma.$transaction(async (tx) => {
-    // Checked explicitly (rather than inferred from the returned row) so
-    // the migration summary can report accountsCreated/accountsReused
-    // accurately — getOrCreateAccount's return value alone doesn't reveal
-    // which branch it took.
-    const preexistingAccount = await tx.account.findUnique({
+  // Serializable: the checks and the posting see one state, and a concurrent
+  // financial write aborts the attempt instead of slipping in between.
+  return runSerializable(async (tx) => {
+    const preexisting = await tx.account.findUnique({
       where: { ownerType_ownerId_currency: { ownerType, ownerId: userId, currency: LEDGER_CURRENCY } },
     });
+    const result = {
+      account: preexisting, accountWasCreated: false, alreadyPosted: false, skipped: false,
+    };
 
-    const account = await getOrCreateAccount(tx, ownerType, userId, LEDGER_CURRENCY);
-    const accountWasCreated = !preexistingAccount;
+    if (preexisting) {
+      // Idempotent rerun: an existing opening journal is kept as it is.
+      const existingJournal = await tx.journal.findUnique({
+        where: { eventType_eventId: { eventType: 'OPENING_BALANCE', eventId: `OPENING_BALANCE:${preexisting.id}` } },
+      });
+      if (existingJournal) return { ...result, alreadyPosted: true };
 
-    // Idempotency guard is (eventType, eventId) inside postJournal itself,
-    // but check first here too so a rerun's summary correctly reports
-    // "already posted" instead of counting a replay as a fresh posting.
-    const existingJournal = await tx.journal.findUnique({
-      where: {
-        eventType_eventId: {
-          eventType: 'OPENING_BALANCE',
-          eventId: `OPENING_BALANCE:${account.id}`,
-        },
-      },
-    });
-    if (existingJournal) {
-      return {
-        account, accountWasCreated, alreadyPosted: true, skipped: false,
-      };
-    }
-
-    // Fix #2 — pre-existing Ledger activity from any event type other than
-    // OPENING_BALANCE blocks posting here. Only meaningful for an account
-    // that already existed (a brand-new account can't have prior entries).
-    if (!accountWasCreated) {
+      // Fix #2 — other Ledger activity means no correct residual can be computed.
+      // isRefundAfterOpening (ledger/seller-funds.js) relies on this check.
       const priorActivityCount = await tx.ledgerEntry.count({
-        where: {
-          accountId: account.id,
-          journal: { eventType: { not: 'OPENING_BALANCE' } },
-        },
+        where: { accountId: preexisting.id, journal: { eventType: { not: 'OPENING_BALANCE' } } },
       });
       if (priorActivityCount > 0) {
         return {
-          account,
-          accountWasCreated,
-          alreadyPosted: false,
-          skipped: true,
-          skipReason: 'EXISTING_LEDGER_ACTIVITY',
-          priorActivityCount,
+          ...result, skipped: true, skipReason: 'EXISTING_LEDGER_ACTIVITY', priorActivityCount,
         };
       }
     }
 
+    // Checked before the account is created: a skipped wallet gets none.
+    const blockers = await findOpeningBlockers(tx, {
+      userId, ownerType, amount, cutoverAt, snapshotTxCount,
+    });
+    if (blockers.length) {
+      return {
+        ...result, skipped: true, skipReason: 'UNRESOLVED_ACTIVITY', blockers,
+      };
+    }
+
+    const account = await getOrCreateAccount(tx, ownerType, userId, LEDGER_CURRENCY);
     await postOpeningBalance(tx, {
       eventId: `OPENING_BALANCE:${account.id}`,
       ownerType,
@@ -296,10 +381,7 @@ async function postOpeningBalanceForWallet({
       cutoverAt,
       currency: LEDGER_CURRENCY,
     });
-
-    return {
-      account, accountWasCreated, alreadyPosted: false, skipped: false,
-    };
+    return { ...result, account, accountWasCreated: !preexisting };
   });
 }
 
@@ -337,6 +419,7 @@ async function runMigration() {
     ambiguousRoleChangedSkipped: [],
     noSignalSkipped: [],
     existingLedgerActivitySkipped: [],
+    unresolvedActivitySkipped: [],
     failed: [],
     totalWalletBalanceIncluded: '0',
     totalOpeningBalancePosted: '0',
@@ -348,7 +431,7 @@ async function runMigration() {
 
   console.log('[P2.5] Step 2/3 — capturing fixed cutover snapshot (read-only, SERIALIZABLE)...');
   const {
-    cutoverAt, wallets, sellerUserIds, customerUserIds,
+    cutoverAt, wallets, sellerUserIds, customerUserIds, historyCounts,
   } = await captureCutoverSnapshot();
   summary.cutoverAt = cutoverAt.toISOString();
   summary.walletsConsidered = wallets.length;
@@ -410,13 +493,22 @@ async function runMigration() {
     try {
       // eslint-disable-next-line no-await-in-loop
       const {
-        accountWasCreated, alreadyPosted, skipped, skipReason, priorActivityCount,
+        accountWasCreated, alreadyPosted, skipped, skipReason, priorActivityCount, blockers,
       } = await postOpeningBalanceForWallet({
         userId: wallet.userId,
         ownerType,
         amount: balance,
         cutoverAt,
+        snapshotTxCount: historyCounts.get(wallet.id) || 0,
       });
+
+      if (skipped && skipReason === 'UNRESOLVED_ACTIVITY') {
+        summary.unresolvedActivitySkipped.push({
+          userId: wallet.userId, walletId: wallet.id, ownerType, balance: balance.toString(), blockers,
+        });
+        // eslint-disable-next-line no-continue
+        continue;
+      }
 
       if (skipped && skipReason === 'EXISTING_LEDGER_ACTIVITY') {
         summary.existingLedgerActivitySkipped.push({
@@ -465,6 +557,7 @@ async function runMigration() {
       ambiguous: summary.ambiguousRoleChangedSkipped.length,
       noSignal: summary.noSignalSkipped.length,
       existingLedgerActivity: summary.existingLedgerActivitySkipped.length,
+      unresolvedActivity: summary.unresolvedActivitySkipped.length,
       zeroBalance: summary.zeroBalanceSkipped,
     },
     failed: summary.failed.length,
@@ -507,4 +600,5 @@ module.exports = {
   runMigration,
   classifyOwnerType,
   postOpeningBalanceForWallet,
+  findOpeningBlockers,
 };

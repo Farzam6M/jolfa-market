@@ -2,6 +2,24 @@ const { Prisma } = require('@prisma/client');
 const { LEDGER_CURRENCY } = require('./ledger.constants');
 
 /**
+ * Whether a refund of these settlements is PROVABLY not part of the opening
+ * balance of `accountId`. Call only when the account has an opening balance.
+ *
+ * The opening-balance script skips an account that already has Ledger activity,
+ * so a SETTLEMENT credit on an opened account was committed after the balances
+ * were captured, and a refund of that settlement is later still. Timestamps
+ * cannot show this near the cutover, so they are not used. Without such a
+ * settlement the order of the two events is unknown: false.
+ */
+async function isRefundAfterOpening(tx, accountId, settlementIds) {
+  if (!settlementIds.length) return false;
+  const settled = await tx.ledgerEntry.findFirst({
+    where: { accountId, direction: 'CREDIT', journal: { eventType: 'SETTLEMENT', eventId: { in: settlementIds } } },
+  });
+  return !!settled;
+}
+
+/**
  * Seller-owned funds according to the SELLER_WALLET Ledger account. Read-only.
  *
  * Wallet.balance is shared by the customer and seller side of a user, so it
@@ -10,13 +28,17 @@ const { LEDGER_CURRENCY } = require('./ledger.constants');
  *
  * A REQUESTED gateway refund of delivered items has already taken the clawback
  * from Wallet.balance but posts its Journal only on confirmation, so that
- * amount is subtracted here. Refunds older than the account's opening balance
- * are already reflected in it.
+ * amount is subtracted here.
+ *
+ * With an opening balance, a pending refund may or may not be reflected in it
+ * already (see isRefundAfterOpening). An unprovable one is resolved against the
+ * caller: by default it is subtracted (less may be taken as seller money); with
+ * `forCustomerSpend` it is not (more stays protected from customer orders).
  *
  * Call inside the transaction that acts on the result, at Serializable
  * isolation when it authorizes a debit.
  */
-async function getSellerAvailableFunds(tx, sellerId) {
+async function getSellerAvailableFunds(tx, sellerId, { forCustomerSpend = false } = {}) {
   const account = await tx.account.findUnique({
     where: { ownerType_ownerId_currency: { ownerType: 'SELLER_WALLET', ownerId: sellerId, currency: LEDGER_CURRENCY } },
   });
@@ -29,24 +51,31 @@ async function getSellerAvailableFunds(tx, sellerId) {
     where: {
       status: 'REQUESTED',
       origin: 'POST_DELIVERY_REFUND',
-      ...(opening ? { createdAt: { gt: opening.createdAt } } : {}),
       reversals: { some: { settlement: { store: { sellerId } } } },
     },
     select: {
       reversals: {
         where: { settlement: { store: { sellerId } } },
-        select: { refundedSellerEarning: true },
+        select: { settlementId: true, refundedSellerEarning: true },
       },
       liabilities: { where: { sellerId }, select: { originalAmount: true, amount: true } },
     },
   });
 
-  return refunds.reduce((available, refund) => {
+  let available = new Prisma.Decimal(account.balance);
+  // eslint-disable-next-line no-restricted-syntax
+  for (const refund of refunds) {
+    if (opening && forCustomerSpend) {
+      const ids = refund.reversals.map((r) => r.settlementId);
+      // eslint-disable-next-line no-await-in-loop, no-continue
+      if (!(await isRefundAfterOpening(tx, account.id, ids))) continue;
+    }
     const requested = refund.reversals.reduce((sum, r) => sum.plus(r.refundedSellerEarning), new Prisma.Decimal(0));
     // The uncollected part never left the wallet.
     const uncollected = refund.liabilities.reduce((sum, l) => sum.plus(l.originalAmount ?? l.amount), new Prisma.Decimal(0));
-    return available.minus(requested.minus(uncollected));
-  }, new Prisma.Decimal(account.balance));
+    available = available.minus(requested.minus(uncollected));
+  }
+  return available;
 }
 
-module.exports = { getSellerAvailableFunds };
+module.exports = { getSellerAvailableFunds, isRefundAfterOpening };

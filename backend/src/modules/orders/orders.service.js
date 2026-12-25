@@ -7,7 +7,7 @@ const { getOrCreateCart, SHIPPING_FEE } = require('../cart/cart.service');
 const { logAdminActivity } = require('../admin/admin.service');
 const { pushNotification } = require('../notifications/notifications.service');
 const { PERMISSIONS } = require('../roles/permissions.constants');
-const { resolveCommissionRate } = require('../commission-rules/commission-rules.service');
+const { resolveCommissionRate, loadActiveCommissionRules } = require('../commission-rules/commission-rules.service');
 const { refundWallet, refundGateway, retryCancellationRefund } = require('../payments/payments.service');
 const { recoverSellerLiabilities } = require('../payout-liabilities/payout-liabilities.service');
 const {
@@ -395,8 +395,8 @@ async function listSettlementsForStore(userId, { page = 1, pageSize = 20 } = {})
  *
  * Per item:
  *   gross          = priceSnapshot * qty
- *   commissionRate = resolveCommissionRate(item.storeId, product.categoryId) at
- *                    settlement time (CAMPAIGN > SELLER > CATEGORY > GLOBAL,
+ *   commissionRate = resolveCommissionRate(item.storeId, product.categoryId) from
+ *                    one rule snapshot taken at settlement time (CAMPAIGN > SELLER > CATEGORY > GLOBAL,
  *                    see commission-rules.service.js)
  *   commission     = round(gross * commissionRate / 100)
  *   sellerEarning  = gross - commission
@@ -428,6 +428,9 @@ async function listSettlementsForStore(userId, { page = 1, pageSize = 20 } = {})
  * Phase 6.
  */
 async function settleDeliveredOrder(tx, order) {
+  // One rule snapshot and one instant for every item of this order.
+  const commissionRules = await loadActiveCommissionRules(tx);
+  const resolvedAt = new Date();
   // eslint-disable-next-line no-restricted-syntax
   for (const item of order.items) {
     // eslint-disable-next-line no-await-in-loop
@@ -438,7 +441,7 @@ async function settleDeliveredOrder(tx, order) {
     const categoryId = storeProduct?.product?.categoryId || null;
 
     // eslint-disable-next-line no-await-in-loop
-    const { rule, rate } = await resolveCommissionRate(item.storeId, categoryId);
+    const { rule, rate } = await resolveCommissionRate(item.storeId, categoryId, resolvedAt, commissionRules);
 
     // Decimal, not float: 3000 at 1.15% is exactly 34.5 and must round to 35.
     const gross = new Prisma.Decimal(item.priceSnapshot).times(item.qty);
