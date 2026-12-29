@@ -1,3 +1,4 @@
+const { readFinalEvidence } = require('./bank-evidence');
 const wallets = require('../ledger/wallets');
 const { Prisma } = require('@prisma/client');
 const { prisma } = require('../../config/database');
@@ -249,7 +250,9 @@ async function listAll({
   const where = {
     ...(status ? { status } : {}),
     ...(sellerId ? { sellerId } : {}),
-    ...(bankReference ? { bankReference } : {}),
+    ...(bankReference ? { OR: [
+      { bankReference }, { resolution: { bankReference } }, { bankProof: { bankReference } }, { nonPayment: { bankReference } },
+    ] } : {}),
     ...(investigation === 'open' ? {
       status: 'APPROVED', dispatchReady: false,
     } : {}),
@@ -258,6 +261,9 @@ async function listAll({
     prisma.payoutRequest.findMany({
       where,
       include: {
+        resolution: true,
+        bankProof: { select: { id: true, outcome: true, source: true, verifiedAt: true, bankReference: true,
+          evidence: true, amount: true, currency: true, bankIban: true, artifactDigest: true } },
         historicalReview: { select: { reason: true } },
         nonPayment: { select: { verifiedAt: true } },
         seller: { select: { id: true, name: true, mobile: true } },
@@ -419,6 +425,7 @@ async function claimDispatch(id, actor) {
   return runSerializable(async (tx) => {
     const row = await tx.payoutRequest.findUnique({ where: { id } });
     if (!row) throw ApiError.notFound();
+    if (row.sellerId === actor.id) throw ApiError.forbidden();
     if (row.status !== 'APPROVED' || !row.dispatchReady || row.investigationAt || row.dispatchAt
       || row.bankReference || await tx.payoutNonPayment.findUnique({ where: { payoutId: id } })) {
       throw ApiError.conflict('Do not send again. Check bank records.');
@@ -467,49 +474,81 @@ async function markFailed(id, failureReason, actor) {
   });
 }
 
-// Record a completed off-platform transfer, or consume independently
-// established final non-payment. Resolution never initiates a transfer.
-async function resolveOutcome(id, actor, confirmation) {
-  const paid = confirmation !== null;
-  if (paid && (!confirmation?.bankReference || !confirmation?.evidence)) {
-    throw ApiError.badRequest('Bank reference and evidence required');
+// Proposals are immutable reports. Neither endpoint can post or release money.
+async function propose(id, actor, manual) {
+  const outcome = manual ? 'PROCESSED' : 'FAILED';
+  try {
+    return await runSerializable(async (tx) => {
+      const row = await tx.payoutRequest.findUnique({
+        where: { id }, include: { resolution: true, historicalReview: true, nonPayment: true, bankProof: true },
+      });
+      if (!row) throw ApiError.notFound();
+      if (row.sellerId === actor.id) throw ApiError.forbidden();
+      const report = manual || row.nonPayment;
+      if (!report || report.currency !== LEDGER_CURRENCY || !row.amount.eq(report.amount)
+        || report.bankIban !== row.bankIban) throw ApiError.conflict('Missing or inconsistent payout report');
+      const { bankReference, evidence } = report;
+      if (row.resolution) {
+        const prior = row.resolution;
+        if (prior.proposedById !== actor.id || prior.outcome !== outcome
+          || prior.bankReference !== bankReference || prior.evidence !== evidence) {
+          throw ApiError.conflict('Conflicting resolution proposal');
+        }
+        return prior;
+      }
+      if (row.status !== 'APPROVED' || row.dispatchReady || row.bankReference || row.historicalReview
+        || !row.approvedAt || (manual && row.nonPayment) || (!manual && !row.investigationAt)
+        || (row.bankProof && (row.bankProof.outcome !== outcome || row.bankProof.bankReference !== bankReference
+          || row.bankProof.evidence !== evidence))) throw ApiError.conflict('Bank investigation required');
+      await assertValidReservation(tx, row);
+      const refs = { OR: [{ bankReference }, { evidence }] };
+      if (await tx.payoutRequest.findFirst({ where: { OR: [{ bankReference }, { bankEvidence: evidence }] } })
+        || await tx.payoutBankEvidence.findFirst({ where: { payoutId: { not: id }, ...refs } })
+        || await tx.payoutNonPayment.findFirst({ where: { payoutId: { not: id }, ...refs } })) {
+        throw ApiError.conflict('Bank reference or evidence already used');
+      }
+      const proposal = await tx.payoutResolution.create({
+        data: { payoutId: id, outcome, bankReference, evidence, proposedById: actor.id },
+      });
+      await logAdminActivity(actor.id, 'ثبت پیشنهاد بررسی واریز', { id, proposalId: proposal.id, outcome }, tx);
+      return proposal;
+    });
+  } catch (err) {
+    if (err.code === 'P2002') throw ApiError.conflict('Resolution or reference already recorded');
+    throw err;
   }
-  const status = paid ? 'PROCESSED' : 'FAILED';
+}
+
+async function approveResolution(id, actor, { proposalId, evidenceId, outcome }) {
+  const paid = outcome === 'PROCESSED';
   let result;
   try {
     result = await runSerializable(async (tx) => {
-      const row = await tx.payoutRequest.findUnique({ where: { id } });
+      const row = await tx.payoutRequest.findUnique({ where: { id }, include: { resolution: true } });
       if (!row) throw ApiError.notFound();
+      const proposal = row.resolution;
+      if (!proposal || proposal.id !== proposalId || proposal.outcome !== outcome) {
+        throw ApiError.conflict('Resolution changed or missing');
+      }
+      if ([proposal.proposedById, row.sellerId, row.dispatchById, row.investigationById].includes(actor.id)) {
+        throw ApiError.forbidden('Independent reviewer required');
+      }
+      const proof = await readFinalEvidence(tx, row, proposal, evidenceId);
       if (row.status !== 'APPROVED') {
-        assertIdempotentOrThrowInvalidTransition(row, status);
-        if (paid && (row.bankReference !== confirmation.bankReference || row.bankEvidence !== confirmation.evidence
-          || row.bankIban !== confirmation.bankIban || !row.amount.eq(confirmation.amount))) {
-          throw ApiError.conflict('Bank confirmation mismatch');
-        }
+        assertIdempotentOrThrowInvalidTransition(row, outcome);
+        if (row.processedById !== actor.id || row.bankReference !== proof.bankReference
+          || row.bankEvidence !== proof.evidence) throw ApiError.conflict('Resolution replay mismatch');
         return { row, replay: true };
       }
-      if (row.dispatchReady || row.bankReference || !row.approvedAt) throw ApiError.conflict('Bank review required');
-      if (await tx.historicalPayoutReview.findUnique({ where: { payoutId: id } })) {
-        throw ApiError.conflict('Historical payout requires separate review');
+      if (row.dispatchReady || row.bankReference || !row.approvedAt
+        || await tx.historicalPayoutReview.findUnique({ where: { payoutId: id } })) {
+        throw ApiError.conflict('Separate bank review required');
       }
-      const proof = await tx.payoutNonPayment.findUnique({ where: { payoutId: id } });
-      if (paid) {
-        if (confirmation.bankIban !== row.bankIban || !row.amount.eq(confirmation.amount)) {
-          throw ApiError.conflict('Bank amount or destination mismatch');
-        }
-        if (proof || await tx.payoutNonPayment.findFirst({ where: { OR: [
-          { bankReference: confirmation.bankReference }, { evidence: confirmation.evidence },
-        ] } })) throw ApiError.conflict('Conflicting bank evidence');
-        await assertValidReservation(tx, row);
-      } else if (!row.investigationAt || !proof || proof.currency !== LEDGER_CURRENCY
-        || !proof.amount.eq(row.amount) || proof.bankIban !== row.bankIban
-        || proof.verifiedAt < (row.dispatchAt || row.approvedAt) || proof.verifiedAt > new Date()) {
-        throw ApiError.conflict('Final non-payment evidence required. Reservation retained.');
-      }
-      const { bankReference, evidence } = paid ? confirmation : proof;
+      if (paid) await assertValidReservation(tx, row);
       const change = await tx.payoutRequest.updateMany({
         where: { id, status: 'APPROVED', dispatchReady: false, bankReference: null },
-        data: { status, bankReference, bankEvidence: evidence, processedById: actor.id, processedAt: new Date(),
+        data: { status: outcome, bankReference: proof.bankReference, bankEvidence: proof.evidence,
+          processedById: actor.id, processedAt: new Date(),
           ...(!paid ? { failureReason: row.investigationReason } : {}) },
       });
       if (change.count !== 1) throw ApiError.conflict('Bank outcome changed');
@@ -519,7 +558,7 @@ async function resolveOutcome(id, actor, confirmation) {
       } else {
         await releaseReservation(tx, row, actor.id);
       }
-      await logAdminActivity(actor.id, 'ثبت نتیجه قطعی واریز بانکی', { id, status }, tx);
+      await logAdminActivity(actor.id, 'ثبت نتیجه قطعی واریز بانکی', { id, outcome, proposalId, evidenceId }, tx);
       return { row: await tx.payoutRequest.findUnique({ where: { id } }) };
     });
   } catch (err) {
@@ -534,7 +573,7 @@ async function resolveOutcome(id, actor, confirmation) {
 }
 
 module.exports = {
-  createPayout, listMine, listAll, approvePayout, rejectPayout, claimDispatch, markFailed,
-  markProcessed: (id, actor, confirmation) => resolveOutcome(id, actor, confirmation),
-  resolveUnpaid: (id, actor) => resolveOutcome(id, actor, null),
+  createPayout, listMine, listAll, approvePayout, rejectPayout, claimDispatch, markFailed, approveResolution,
+  proposePaid: (id, actor, report) => propose(id, actor, report),
+  proposeUnpaid: (id, actor) => propose(id, actor, null),
 };

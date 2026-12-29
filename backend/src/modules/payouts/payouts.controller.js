@@ -26,8 +26,8 @@ const reject = asyncHandler(async (req, res) => res.json(
   new ApiResponse(await service.rejectPayout(req.params.id, req.body.reason, req.user), 'درخواست برداشت رد شد'),
 ));
 
-const markProcessed = asyncHandler(async (req, res) => res.json(
-  new ApiResponse(await service.markProcessed(req.params.id, req.user, req.body), 'واریز درخواست برداشت ثبت شد'),
+const proposePaid = asyncHandler(async (req, res) => res.json(
+  new ApiResponse(await service.proposePaid(req.params.id, req.user, req.body), 'گزارش ثبت شد؛ وجه همچنان رزرو است'),
 ));
 
 const markFailed = asyncHandler(async (req, res) => res.json(
@@ -35,7 +35,10 @@ const markFailed = asyncHandler(async (req, res) => res.json(
 ));
 
 module.exports = {
+  approveResolution: asyncHandler(async (req, res) => res.json(
+    new ApiResponse(await service.approveResolution(req.params.id, req.user, req.body)),
+  )),
   claimDispatch: asyncHandler(async (req, res) => res.json(new ApiResponse(await service.claimDispatch(req.params.id, req.user)))),
-  resolveUnpaid: asyncHandler(async (req, res) => res.json(new ApiResponse(await service.resolveUnpaid(req.params.id, req.user)))),
-  create, listMine, listAll, approve, reject, markProcessed, markFailed,
+  proposeUnpaid: asyncHandler(async (req, res) => res.json(new ApiResponse(await service.proposeUnpaid(req.params.id, req.user)))),
+  create, listMine, listAll, approve, reject, proposePaid, markFailed,
 };

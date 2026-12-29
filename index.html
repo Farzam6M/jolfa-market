@@ -8843,7 +8843,7 @@ function loadMoreSellerPayouts() {
      GET   /admin/payouts                 (status?, sellerId?, page, pageSize)
      PATCH /admin/payouts/:id/approve
      PATCH /admin/payouts/:id/reject          body: { reason? }
-     PATCH /admin/payouts/:id/mark-processed
+     PATCH /admin/payouts/:id/propose-paid, propose-unpaid, approve-resolution
      PATCH /admin/payouts/:id/mark-failed     body: { failureReason }
    Completely independent of the seller's own payout section above
    (_sellerPayoutsCache/renderSellerPayoutsSection/submitSellerPayout) — own
@@ -8898,10 +8898,16 @@ function apPayoutRowHtml(p) {
     actionsHtml += `<svg class="row-action-ic" viewBox="0 0 24 24" width="16" height="16" style="stroke:#B91C1C;margin-right:10px;" onclick="apPayoutOpenReject('${escJsAttr(p.id)}')" title="رد درخواست"><use href="#i-x"/></svg>`;
   } else if (status === 'APPROVED') {
     const action = (fn, title) => `<button class="row-action-ic" style="width:auto" onclick="${fn}('${escJsAttr(p.id)}')">${title}</button>`;
-    if (p.dispatchReady && !p.nonPayment) actionsHtml += action('apClaimDispatch', 'پذیرش واریز');
-    else if (!p.nonPayment) actionsHtml += action('apPayoutMarkProcessed', 'ثبت واریز قطعی');
-    if (!p.investigationAt) actionsHtml += action('apPayoutOpenMarkFailed', 'گزارش ابهام');
-    else if (p.nonPayment) actionsHtml += action('apResolveUnpaid', 'ثبت عدم پرداخت قطعی');
+    const r = p.resolution, b = p.bankProof;
+    const viewer = getCurrentUser()?.id;
+    if (p.dispatchReady && !r && !b && !p.nonPayment) actionsHtml += action('apClaimDispatch', 'پذیرش واریز');
+    else if (!r && !p.nonPayment && b?.outcome !== 'FAILED') actionsHtml += action('apPayoutReportPaid', 'گزارش دستی واریز');
+    if (!p.investigationAt && !r) actionsHtml += action('apPayoutOpenMarkFailed', 'گزارش ابهام');
+    if (!r && p.investigationAt && p.nonPayment) actionsHtml += action('apProposeUnpaid', 'پیشنهاد عدم پرداخت');
+    if (r && b && r.outcome === b.outcome && r.bankReference === b.bankReference && r.evidence === b.evidence
+      && viewer && ![p.sellerId, r.proposedById, p.dispatchById, p.investigationById].includes(viewer)) {
+      actionsHtml += action('apReviewResolution', 'بررسی مستقل');
+    } else if (r) actionsHtml += ' در انتظار بررسی مستقل';
   }
 
   return `<tr data-payout-id="${escapeHtml(p.id)}">
@@ -9015,6 +9021,8 @@ function apPayoutOpenDetail(id) {
     <div style="font-size:12px;color:var(--gray-500);margin-bottom:10px;">شناسه: ${escapeHtml(p.id || '—')}</div>
     <div>شماره پیگیری بانک: ${escapeHtml(p.bankReference || '—')}</div>
     <div>شناسه مستند: ${escapeHtml(p.bankEvidence || '—')}</div>
+    ${p.resolution ? `<div>گزارش دستی: ${escapeHtml(p.resolution.outcome)} — ${escapeHtml(p.resolution.bankReference)} — ${escapeHtml(p.resolution.evidence)} — ${escapeHtml(p.resolution.proposedById)}</div>` : ''}
+    ${p.bankProof ? `<div>مدرک مستقل: ${escapeHtml(p.bankProof.source)} — ${escapeHtml(p.bankProof.bankReference)} — ${escapeHtml(p.bankProof.evidence)} — ${escapeHtml(p.bankProof.outcome)}</div>` : '<div>مدرک مستقل بانکی ثبت نشده است.</div>'}
     <div>مسئول واریز: ${escapeHtml(p.dispatchById || '—')}</div>
     <div>بررسی: ${escapeHtml(p.investigationReason || p.historicalReview?.reason || '—')}</div>
     ${status === 'APPROVED' && !p.dispatchReady ? '<strong>واریز را تکرار نکنید. نتیجه را از بانک پیگیری کنید.</strong>' : ''}
@@ -9092,11 +9100,11 @@ async function apPayoutSubmitReject() {
   }
 }
 
-async function apBankAction(id, action, question, success) {
+async function apBankAction(id, action, question, success, body = {}) {
   if (_apPayoutsRowBusy.has(id) || !confirm(question)) return;
   apPayoutSetRowBusy(id, true);
   try {
-    await authApiFetch('/admin/payouts/' + encodeURIComponent(id) + '/' + action, { method: 'PATCH', body: {} });
+    await authApiFetch('/admin/payouts/' + encodeURIComponent(id) + '/' + action, { method: 'PATCH', body });
     alert(success);
   } catch (err) {
     alert(apPayoutsErrorMessage(err) + ' — واریز انجام ندهید. وضعیت را بررسی کنید.');
@@ -9111,13 +9119,22 @@ function apClaimDispatch(id) {
   return apBankAction(id, 'claim-dispatch', 'مسئولیت یک بار واریز ' + fmtPriceFa(p.amount) + ' تومان به ' + p.bankIban + ' را پس از بررسی نبود واریز قبلی می‌پذیرید؟',
     'مسئولیت ثبت شد. سامانه پولی ارسال نکرد. در صورت ابهام واریز را تکرار نکنید.');
 }
-function apResolveUnpaid(id) {
-  return apBankAction(id, 'resolve-unpaid', 'با استناد به سند قطعی عدم پرداخت بانک، وجه رزرو شده آزاد شود؟',
-    'نتیجه عدم پرداخت ثبت شد.');
+function apProposeUnpaid(id) {
+  return apBankAction(id, 'propose-unpaid', 'پیشنهاد عدم پرداخت برای بررسی مستقل ثبت شود؟',
+    'پیشنهاد ثبت شد؛ وجه همچنان رزرو است.');
+}
+function apReviewResolution(id) {
+  const p = apPayoutFindLocal(id);
+  const r = p?.resolution, b = p?.bankProof;
+  if (!r || !b) return;
+  const decision = b.outcome === 'FAILED' ? 'عدم پرداخت قطعی و آزادسازی وجه' : 'پرداخت قطعی';
+  const question = [decision, b.source, b.bankReference, b.evidence, b.artifactDigest,
+    b.bankIban, fmtPriceFa(b.amount) + ' تومان', 'سند مستقل و مبلغ و مقصد را بررسی و تأیید کرده‌اید؟'].join('\n');
+  return apBankAction(id, 'approve-resolution', question, 'نتیجه قطعی ثبت شد.',
+    { proposalId: r.id, evidenceId: b.id, outcome: b.outcome });
 }
 
-/* ---------- MARK PROCESSED (APPROVED -> PROCESSED) — «ثبت واریز موفق» ---------- */
-async function apPayoutMarkProcessed(id) {
+async function apPayoutReportPaid(id) {
   if (_apPayoutsRowBusy.has(id)) return;
   const p = apPayoutFindLocal(id);
   if (!p) return;
@@ -9132,8 +9149,8 @@ async function apPayoutMarkProcessed(id) {
   if (!bankIban) return;
   apPayoutSetRowBusy(id, true);
   try {
-    await authApiFetch('/admin/payouts/' + encodeURIComponent(id) + '/mark-processed', { method: 'PATCH', body: { bankReference, evidence, amount, bankIban, currency: 'TMN' } });
-    toast('واریز درخواست برداشت ثبت شد');
+    await authApiFetch('/admin/payouts/' + encodeURIComponent(id) + '/propose-paid', { method: 'PATCH', body: { bankReference, evidence, amount, bankIban, currency: 'TMN' } });
+    toast('گزارش دستی ثبت شد؛ وجه تا تأیید مستقل رزرو است.');
     await renderAdminPayoutsSection(true);
   } catch (err) {
     toast(apPayoutsErrorMessage(err));

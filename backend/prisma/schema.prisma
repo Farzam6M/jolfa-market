@@ -890,6 +890,8 @@ enum PayoutStatus {
 }
 
 model PayoutRequest {
+  resolution PayoutResolution?
+  bankProof PayoutBankEvidence?
   payoutPostingTx String? @ignore
   dispatchReady Boolean @default(false)
   dispatchAt DateTime?
@@ -1603,4 +1605,37 @@ model PayoutNonPayment {
   bankIban String
   verifiedAt DateTime
   @@map("payout_non_payments")
+}
+
+// S5-B. A human proposal is never bank evidence.
+model PayoutResolution {
+  id String @id @default(uuid())
+  payoutId String @unique
+  payout PayoutRequest @relation(fields: [payoutId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  outcome PayoutStatus
+  bankReference String @unique
+  evidence String @unique
+  proposedById String
+  proposedAt DateTime @default(now())
+  @@map("payout_resolutions")
+}
+
+model PayoutBankEvidence {
+  id String @id @default(uuid())
+  payoutId String @unique
+  payout PayoutRequest @relation(fields: [payoutId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  outcome PayoutStatus
+  bankReference String @unique
+  evidence String @unique
+  amount Decimal @db.Decimal(12, 0)
+  currency String
+  bankIban String
+  source String
+  sourceEvent String
+  artifactDigest String @unique
+  verifiedAt DateTime
+  importedAt DateTime @default(now())
+  importedBy String @default(dbgenerated("SESSION_USER"))
+  @@unique([source, sourceEvent])
+  @@map("payout_bank_evidence")
 }

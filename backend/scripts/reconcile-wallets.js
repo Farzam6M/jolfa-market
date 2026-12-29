@@ -16,6 +16,7 @@
  * Loads whole tables into memory: meant for the current data volume.
  */
 
+const { inspectSettlements, inspectOutcomes } = require('./lib/payout-audit');
 const { Prisma } = require('@prisma/client');
 const { prisma } = require('../src/config/database');
 
@@ -35,14 +36,17 @@ async function reconcile(tx) {
   const history = await tx.walletTransaction.findMany();
   const accounts = await tx.account.findMany();
   const journals = await tx.journal.findMany({ include: { entries: true } });
-  const orders = byId(await tx.order.findMany({ select: { id: true, userId: true } }));
+  const orders = byId(await tx.order.findMany({ select: { id: true, userId: true, total: true, subtotal: true, shippingFee: true } }));
+  const items = byId(await tx.orderItem.findMany({ select: {
+    id: true, orderId: true, storeId: true, priceSnapshot: true, qty: true,
+  } }));
   const payments = byId(await tx.payment.findMany());
   const refunds = byId(await tx.paymentRefund.findMany({ include: { reversals: true, liabilities: true } }));
   const settlements = byId(await tx.orderItemSettlement.findMany());
   const stores = byId(await tx.store.findMany({ select: { id: true, sellerId: true } }));
   const liabilities = byId(await tx.sellerPayoutLiability.findMany());
   const topUps = byId(await tx.walletTopUp.findMany());
-  const payouts = byId(await tx.payoutRequest.findMany({ include: { nonPayment: true } }));
+  const payouts = byId(await tx.payoutRequest.findMany({ include: { nonPayment: true, resolution: true, bankProof: true } }));
 
   const historicalPayouts = await tx.historicalPayoutReview.findMany();
   const findings = [];
@@ -134,6 +138,8 @@ async function reconcile(tx) {
     }
   });
 
+  inspectSettlements({ settlements, payments, orders, items, stores, accountById, journal, report, findings, manualReview });
+  inspectOutcomes({ payouts, report, findings, manualReview });
   settlements.forEach((s) => {
     const sellerId = stores.get(s.storeId)?.sellerId;
     if (!sellerId) {
@@ -263,7 +269,11 @@ async function reconcile(tx) {
   // Compare all recoveries with original principal less current debt.
   const recoveredLedger = new Map();
   journals.filter((j) => j.eventType === 'LIABILITY_RECOVERY').forEach((j) => {
-    const liability = liabilities.get(j.eventId.split(':')[1]);
+    const [settlementId, liabilityId] = j.eventId.split(':');
+    const liability = liabilities.get(liabilityId);
+    if (liability && stores.get(settlements.get(settlementId)?.storeId)?.sellerId !== liability.sellerId) {
+      report(findings, 'RECOVERY_SELLER_MISMATCH', { journalId: j.id });
+    }
     if (liability) addTo(recoveredLedger, liability.id, legs(j, SELLER, liability.sellerId).negated());
   });
   liabilities.forEach((l) => {

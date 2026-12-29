@@ -27,7 +27,7 @@ const rejectPayoutSchema = z.object({
 });
 
 const reference = z.string().trim().min(1).max(200).regex(/^[^\x00-\x1f\x7f]+$/);
-const markProcessedSchema = z.object({
+const paidReportSchema = z.object({
   bankReference: reference, evidence: reference, bankIban: ibanSchema,
   amount: z.string().regex(/^[1-9][0-9]{0,11}$/), currency: z.literal('TMN'),
 }).strict();
@@ -54,8 +54,11 @@ const adminListQuerySchema = listQuerySchema.extend({
 
 module.exports = {
   createPayoutSchema,
+  reviewSchema: z.object({
+    proposalId: z.string().uuid(), evidenceId: z.string().uuid(), outcome: z.enum(['PROCESSED', 'FAILED']),
+  }).strict(),
   rejectPayoutSchema,
-  markFailedPayoutSchema, markProcessedSchema,
+  markFailedPayoutSchema, paidReportSchema,
   idParamSchema,
   listQuerySchema,
   adminListQuerySchema,
