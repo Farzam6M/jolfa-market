@@ -26,7 +26,7 @@ async function readWallet(tx, userId, side) {
   const frozen = a.status !== 'ACTIVE' || locked.lt(0) || a.balance.lt(locked);
   return {
     account: a, frozen, underReview, locked,
-    available: frozen ? new Prisma.Decimal(0) : a.balance.minus(locked),
+    available: frozen || underReview ? new Prisma.Decimal(0) : a.balance.minus(locked),
   };
 }
 
@@ -38,8 +38,8 @@ async function eligibleSeller(tx, sellerId) {
 }
 
 async function requireEligibleSeller(tx, sellerId) {
-  const { frozen } = await readWallet(tx, sellerId, 'SELLER');
-  if (frozen || !(await eligibleSeller(tx, sellerId))) throw ApiError.conflict('برداشت برای این فروشگاه فعال نیست');
+  const { frozen, underReview } = await readWallet(tx, sellerId, 'SELLER');
+  if (frozen || underReview || !(await eligibleSeller(tx, sellerId))) throw ApiError.conflict('برداشت برای این فروشگاه فعال نیست');
 }
 
 function checkBuyer(userId, store) {

@@ -43,9 +43,10 @@ async function reconcile(tx) {
   const liabilities = byId(await tx.sellerPayoutLiability.findMany());
   const payouts = byId(await tx.payoutRequest.findMany());
 
+  const historicalPayouts = await tx.historicalPayoutReview.findMany();
   const findings = [];
   const info = [];
-  const manualReview = [];
+  const manualReview = historicalPayouts.map((p) => ({ type: 'HISTORICAL_PAYOUT', ...p }));
   const report = (list, type, details) => list.push({ type, ...details });
 
   const accountById = byId(accounts);
@@ -95,6 +96,9 @@ async function reconcile(tx) {
     switch (j.eventType) {
       case 'PAYMENT_CONFIRMED': hasSource = ['SUCCESS', 'REFUNDED'].includes(payments.get(id)?.status); break;
       case 'PAYMENT_REVERSED': hasSource = [...refunds.values()].some((r) => r.paymentId === id && r.status === 'PROCESSED' && r.origin !== 'POST_DELIVERY_REFUND'); break;
+      case 'BALANCE_CORRECTION':
+        hasSource = settlements.has(id) && !journal('SETTLEMENT', id);
+        break;
       case 'SETTLEMENT': hasSource = settlements.has(id); break;
       case 'REFUND_HOLD': hasSource = refunds.get(id)?.ledgerHold; break;
       case 'REFUND_RELEASE': hasSource = refunds.get(id)?.ledgerHold && refunds.get(id).status === 'FAILED'; break;
@@ -130,7 +134,13 @@ async function reconcile(tx) {
       report(findings, 'INCOMPLETE_RELATION', { settlementId: s.id });
       return;
     }
-    expectLeg(s.settledAt, 'SETTLEMENT', s.id, SELLER, sellerId, D(s.sellerEarning));
+    const correction = journal('BALANCE_CORRECTION', s.id);
+    const event = correction ? 'BALANCE_CORRECTION' : 'SETTLEMENT';
+    expectLeg(s.settledAt, event, s.id, SELLER, sellerId, D(s.sellerEarning));
+    if (correction) {
+      expectLeg(s.settledAt, event, s.id, 'PLATFORM_CASH', 'PLATFORM', D(s.grossAmount).negated());
+      expectLeg(s.settledAt, event, s.id, 'PLATFORM_REVENUE', 'PLATFORM', D(s.commissionAmount));
+    }
   });
 
   refunds.forEach((r) => {

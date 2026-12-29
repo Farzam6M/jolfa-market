@@ -269,6 +269,10 @@ async function postJournal(tx, {
     if (['CUSTOMER_WALLET', 'SELLER_WALLET'].includes(a.ownerType)) {
       const { readWallet } = require('./wallets');
       const bound = await readWallet(tx, a.ownerId, a.ownerType.split('_')[0]);
+      if (bound.underReview && ['PAYMENT_CONFIRMED', 'PAYOUT_RESERVE'].includes(eventType)
+        && legs.some((l) => l.accountId === a.id && l.direction === 'DEBIT')) {
+        throw ApiError.conflict('Historical classification required');
+      }
       protectedPrincipal.set(a.id, bound.locked);
       if (bound.account.id !== a.id || bound.frozen) {
         throw ApiError.conflict('Wallet under financial review');

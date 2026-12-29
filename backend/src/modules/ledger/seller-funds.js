@@ -8,6 +8,13 @@ async function sellerFunds(tx, sellerId, fundingObligationId) {
   const { available, frozen } = await readWallet(tx, sellerId, 'SELLER');
   const blocked = { blocked: true, available: new Prisma.Decimal(0) };
   if (frozen) return blocked;
+  // An uncertain payout is a restriction, never another monetary debit.
+  const historical = await tx.historicalPayoutReview.findFirst({ where: { sellerId }, select: { payoutId: true } });
+  if (historical) return blocked;
+  const uncertain = await tx.payoutRequest.findFirst({
+    where: { sellerId, status: 'APPROVED', investigationAt: { not: null } }, select: { id: true },
+  });
+  if (uncertain) return blocked;
 
   const sellerOrder = {
     OR: [
@@ -53,7 +60,7 @@ async function sellerFunds(tx, sellerId, fundingObligationId) {
     where: {
       obligationId: null,
       AND: [
-        { OR: [{ status: { not: 'PROCESSED' } }, { ledgerStatus: null }, { ledgerStatus: { not: 'POSTED' } }] },
+        { OR: [{ origin: null }, { status: { not: 'PROCESSED' } }, { ledgerStatus: null }, { ledgerStatus: { not: 'POSTED' } }] },
         { OR: [sellerAttempt, { order: sellerOrder }] },
       ],
     },

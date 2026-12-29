@@ -8,6 +8,9 @@ const { LEDGER_CURRENCY, PLATFORM_LEDGER_OWNER_ID, EVENT_ACCOUNT_MAP } = require
  * amount, Ledger currency), neither released nor processed yet.
  */
 async function findReservationProblem(db, payout) {
+  if (await db.historicalPayoutReview.findUnique({ where: { payoutId: payout.id } })) {
+    return 'HISTORICAL_PAYOUT_REQUIRES_EVIDENCE';
+  }
   const reserve = await db.journal.findUnique({
     where: { eventType_eventId: { eventType: 'PAYOUT_RESERVE', eventId: payout.id } },
     include: { entries: { include: { account: true } } },

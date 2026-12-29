@@ -68,6 +68,7 @@ enum UserStatus {
 }
 
 model User {
+  historicalPayoutReviews HistoricalPayoutReview[]
   accountWallets AccountWallet[]
   legacyReview LegacyWalletReview?
   id             String       @id @default(uuid())
@@ -891,6 +892,7 @@ enum PayoutStatus {
 }
 
 model PayoutRequest {
+  historicalReview HistoricalPayoutReview?
   bankReference String? @unique
   investigationReason String?
   investigationAt DateTime?
@@ -1133,6 +1135,7 @@ enum LedgerDirection {
 // eventId (a PayoutRequest.id) in a later phase — never one generic
 // "PayoutRequest event" identity for every stage (design doc §7, Decision 5).
 enum LedgerEventType {
+  BALANCE_CORRECTION
   REFUND_HOLD
   REFUND_RELEASE
   PAYMENT_CONFIRMED
@@ -1507,4 +1510,45 @@ model RefundObligation {
   attempts    PaymentRefund[]
   @@index([paymentId, completedAt])
   @@map("refund_obligations")
+}
+
+// A review flag refers to the original obligation. It has no monetary balance.
+model HistoricalPayoutReview {
+  payout PayoutRequest @relation(fields: [payoutId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  seller User @relation(fields: [sellerId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  payoutId String @id
+  sellerId String
+  reason String
+  openedAt DateTime @default(now())
+  @@index([sellerId])
+  @@map("historical_payout_reviews")
+}
+
+model RemediationBatch {
+  id String @id
+  digest String @unique
+  manifest Json
+  submittedBy String
+  submittedAt DateTime @default(now())
+  approvals RemediationApproval[]
+  receipt RemediationReceipt?
+  @@map("remediation_batches")
+}
+
+model RemediationApproval {
+  batchId String
+  batch RemediationBatch @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  reviewer String
+  approvedAt DateTime @default(now())
+  @@id([batchId, reviewer])
+  @@map("remediation_approvals")
+}
+
+model RemediationReceipt {
+  batchId String @id
+  batch RemediationBatch @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  appliedBy String
+  appliedAt DateTime @default(now())
+  transactionId String @unique
+  @@map("remediation_receipts")
 }
