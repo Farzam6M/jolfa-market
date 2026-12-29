@@ -2670,27 +2670,15 @@
 
       <!-- Admin: Reports -->
       <div id="admin-areports" style="display:none;">
-        <div class="dash-hd"><div><h1>گزارشات و آمار کلی</h1><p>عملکرد کلی سایت در 30 روز اخیر</p></div></div>
-        <div class="stat-cards">
-          <div class="stat-card"><div class="stat-ic" style="background:#DDD6FE;"><svg style="stroke:var(--primary);"><use href="#i-coin"/></svg></div><div><div class="sl">گردش مالی کل</div><div class="sn">8.2M</div><div class="sc up">↑ %22</div></div></div>
-          <div class="stat-card"><div class="stat-ic" style="background:#DCFCE7;"><svg style="stroke:#15803D;"><use href="#i-cart"/></svg></div><div><div class="sl">سفارش موفق</div><div class="sn">50,200</div><div class="sc up">↑ %9</div></div></div>
-          <div class="stat-card"><div class="stat-ic" style="background:#FEF3C7;"><svg style="stroke:#B45309;"><use href="#i-chat"/></svg></div><div><div class="sl">چت فعال</div><div class="sn">3,100</div><div class="sc up">↑ %14</div></div></div>
-          <div class="stat-card"><div class="stat-ic" style="background:#FCE7F3;"><svg style="stroke:#BE185D;"><use href="#i-star-fill"/></svg></div><div><div class="sl">رضایت کاربران</div><div class="sn">%98</div><div class="sc up">↑ %1</div></div></div>
+        <div class="dash-hd"><div><h1>گزارشات و آمار کلی</h1>
+          <p>تاریخ میلادی، شامل هر دو روز (UTC) · حداکثر ۳۶۶ روز · مبالغ به تومان</p>
+        </div></div>
+        <div class="dash-card" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center">
+          <label>از <input type="date" id="reportFrom" onchange="loadAdminReports()"></label>
+          <label>تا <input type="date" id="reportTo" onchange="loadAdminReports()"></label>
+          <button class="btn btn-primary" type="button" onclick="loadAdminReports()">به‌روزرسانی</button>
         </div>
-        <div class="dash-card">
-          <h3>روند فروش ماهانه</h3>
-          <div class="mini-chart" style="height:120px;"><div class="bar" style="height:45%"></div><div class="bar" style="height:55%"></div><div class="bar" style="height:50%"></div><div class="bar" style="height:68%"></div><div class="bar" style="height:60%"></div><div class="bar" style="height:78%"></div><div class="bar" style="height:72%"></div><div class="bar" style="height:88%"></div><div class="bar" style="height:95%"></div><div class="bar" style="height:82%"></div><div class="bar" style="height:90%"></div><div class="bar" style="height:100%"></div></div>
-          <div class="chart-month-labels" style="display:flex;justify-content:space-between;font-size:10px;color:var(--gray-400);margin-top:8px;"><span>فروردین</span><span>اردیبهشت</span><span>خرداد</span><span>تیر</span><span>مرداد</span><span>شهریور</span><span>مهر</span><span>آبان</span><span>آذر</span><span>دی</span><span>بهمن</span><span>اسفند</span></div>
-        </div>
-
-        <div class="dash-card" style="grid-column:1/-1;">
-          <h3>اشتراک فروشگاه‌ها و کارمزد</h3>
-          <p style="font-size:12px;color:var(--gray-400);margin-top:4px;margin-bottom:14px;">فروشگاه‌های جدید بلافاصله پس از تایید مدارک، ۲ ماه اشتراک رایگان و بدون کارمزد دریافت می‌کنند؛ پس از پایان این دوره، ۷٪ از هر فروش به عنوان کارمزد سایت برداشت می‌شود.</p>
-          <div class="stat-cards" style="grid-template-columns:repeat(2,1fr);">
-            <div class="stat-card"><div class="stat-ic" style="background:#DDD6FE;"><svg style="stroke:var(--primary);"><use href="#i-crown"/></svg></div><div><div class="sl">در دوره رایگان (بدون کارمزد)</div><div class="sn">18</div><div class="sc up">فروشگاه</div></div></div>
-            <div class="stat-card"><div class="stat-ic" style="background:#FEF3C7;"><svg style="stroke:#B45309;"><use href="#i-percent"/></svg></div><div><div class="sl">حالت کارمزد ۷٪</div><div class="sn">64</div><div class="sc dn">فروشگاه</div></div></div>
-          </div>
-        </div>
+        <div id="reportResults" aria-live="polite"></div>
       </div>
 
       <!-- Admin: Site Settings -->
@@ -4753,6 +4741,8 @@ function redirectAfterLogin(user) {
    نشان می‌دهد تا برای کاربر گیج‌کننده نباشد. امضای تابع همان قبلی
    (بدون آرگومان) هم کار می‌کند — همهٔ onclick="doLogout()" موجود دست‌نخورده. */
 async function doLogout(reason) {
+  ++reportRequest;
+  document.getElementById('reportResults').textContent = '';
   const refreshToken = getRefreshToken();
   try {
     /* Best-effort: حتی اگر این درخواست شکست بخورد (مثلاً شبکه قطع باشد)،
@@ -9731,7 +9721,80 @@ async function renderRefundWorklist(page = 1) {
 }
 
 /* Admin dashboard tabs */
+let reportRequest = 0;
+async function loadAdminReports(initial = false) {
+  const request = ++reportRequest;
+  const target = document.getElementById('reportResults');
+  const from = document.getElementById('reportFrom');
+  const to = document.getElementById('reportTo');
+  if (initial && !from.value && !to.value) {
+    const now = Date.now();
+    from.value = new Date(now - 29 * 86400000).toISOString().slice(0, 10);
+    to.value = new Date(now).toISOString().slice(0, 10);
+  }
+  if (!from.value || !to.value || from.value > to.value ||
+      Date.parse(to.value) - Date.parse(from.value) > 365 * 86400000) {
+    target.textContent = 'بازه معتبر بین یک تا ۳۶۶ روز انتخاب کنید.';
+    return;
+  }
+  target.textContent = 'در حال دریافت گزارش…';
+  try {
+    const query = new URLSearchParams({ from: from.value, to: to.value });
+    const data = await authApiFetch('/admin/reports?' + query);
+    if (request !== reportRequest) return;
+    if (data.currency !== 'TMN') throw new Error();
+    if (data.empty) {
+      target.textContent = 'در این بازه داده‌ای برای گزارش وجود ندارد.';
+      return;
+    }
+    const card = (icon, label, value, note) => `
+      <div class="stat-card"><div class="stat-ic" style="background:#DDD6FE">
+        <svg style="stroke:var(--primary)"><use href="#i-${icon}"/></svg></div>
+        <div style="min-width:0;overflow-wrap:anywhere"><div class="sl">${label}</div>
+        <div class="sn">${escapeHtml(String(value))}</div><div class="sc">${note}</div></div></div>`;
+    const row = (label, value) => `<div style="display:flex;justify-content:space-between;gap:12px;padding:6px 0">
+      <span>${escapeHtml(label)}</span><b dir="ltr">${fa(value)}</b></div>`;
+    const statuses = { PENDING:'در انتظار', CONFIRMED:'تأیید شده', PREPARING:'در حال آماده‌سازی',
+      SENT:'ارسال شده', DELIVERED:'تحویل شده', CANCELLED:'لغو شده' };
+    target.innerHTML = `
+      <div class="stat-cards">
+        ${card('coin','فروش ناخالص کالا',fa(data.gross),'تسویه ثبت‌شده در دفتر کل')}
+        ${card('cart','تحویل شده',fa(data.delivered),'از ' + fa(data.orderCount) + ' سفارش ثبت‌شده')}
+        ${card('chat','گفتگوهای دارای پیام',fa(data.chats),'پشتیبانی و فروشگاه')}
+        ${card('star-fill','میانگین امتیاز کالا',data.rating ?? 'بدون امتیاز',fa(data.reviewCount) + ' نظر تأییدشده')}
+      </div>
+      <div class="dash-card"><h3>فروش ناخالص ماهانه در بازه انتخابی</h3>
+        ${data.gross === '0' ? '<p>فروش تسویه‌شده‌ای ثبت نشده است.</p>' : `
+        <div style="overflow-x:auto" dir="ltr"><div style="min-width:${data.months.length * 105}px">
+          <div class="mini-chart" style="height:120px">${data.months.map(m =>
+            `<div class="bar" style="height:${m.height}%"></div>`).join('')}</div>
+          <div style="display:flex;gap:5px;text-align:center;font-size:12px">${data.months.map(m =>
+            `<div style="flex:1">${escapeHtml(m.month)}<br>${fa(m.amount)}</div>`).join('')}</div>
+        </div></div>`}
+      </div>
+      <div class="dash-card"><h3>دفتر کل بر اساس تاریخ ثبت رویداد</h3>
+        <p>فقط رویدادهای تسویه، بازپرداخت پس از تحویل و واریز فروشنده در بازه انتخابی</p>
+        ${row('سهم فروشندگان هنگام تسویه', data.seller)}
+        ${row('کارمزد تسویه', data.commission)}
+        ${row('کارمزد برگشتی', data.reversed)}
+        ${row('خالص کارمزد دوره', data.netCommission)}
+        ${row('بازپرداخت پس از تحویل', data.refunds)}
+        ${row('واریز انجام‌شده به فروشندگان', data.payouts)}
+      </div>
+      <div class="dash-card"><h3>وضعیت فعلی سفارش‌های ثبت‌شده در بازه</h3>
+        ${Object.entries(data.statuses).map(([key,n]) => row(statuses[key] || key,n)).join('') || 'سفارشی ثبت نشده است.'}
+      </div>
+      <div class="dash-card"><h3>تعداد ردیف‌های تسویه بر اساس نرخ ثبت‌شده کارمزد</h3>
+        ${data.rates.map(r => row(r.rate + '٪',r.items)).join('') || 'تسویه‌ای ثبت نشده است.'}
+      </div>`;
+  } catch (error) {
+    if (request === reportRequest) target.textContent = error.status === 403
+      ? 'دسترسی به گزارش مجاز نیست.' : 'دریافت گزارش ناموفق بود. دوباره تلاش کنید.';
+  }
+}
+
 function adminTab(el, tab, opts) {
+  if (tab === 'areports') loadAdminReports(true);
   closeDashSidebarMobile();
   document.querySelectorAll('#page-admin .dash-mi').forEach(x=>x.classList.remove('act'));
   el.classList.add('act');

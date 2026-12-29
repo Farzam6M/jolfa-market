@@ -1,3 +1,4 @@
+const reportsService = require('./reports.service');
 const asyncHandler = require('../../utils/asyncHandler');
 const ApiResponse = require('../../utils/ApiResponse');
 const service = require('./admin.service');
@@ -23,5 +24,9 @@ const deleteSeller = asyncHandler(async (req, res) => {
 });
 
 module.exports = {
+  reports: asyncHandler(async (req, res) => {
+    res.set("Cache-Control", "private, no-store");
+    res.json(new ApiResponse(await reportsService.summary(req.query)));
+  }),
   overview, activityLog, createAdmin, deleteSeller,
 };
