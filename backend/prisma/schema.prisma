@@ -68,6 +68,8 @@ enum UserStatus {
 }
 
 model User {
+  accountWallets AccountWallet[]
+  legacyReview LegacyWalletReview?
   id             String       @id @default(uuid())
   name           String
   mobile         String       @unique
@@ -564,6 +566,9 @@ enum PaymentStatus {
 }
 
 model Payment {
+  obligations RefundObligation[]
+  walletAccountId String?
+  walletSource AccountWallet? @relation(fields: [walletAccountId], references: [accountId], onDelete: Restrict)
   id              String        @id @default(uuid())
   orderId         String
   order           Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
@@ -780,6 +785,12 @@ enum PaymentRefundLedgerStatus {
 }
 
 model PaymentRefund {
+  obligationId String?
+  obligation RefundObligation? @relation(fields: [obligationId], references: [id], onDelete: Restrict)
+  decidedById String?
+  decidedAt DateTime?
+  externalReference String? @unique
+  ledgerHold Boolean @default(false)
   id        String  @id @default(uuid())
   paymentId String
   payment   Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
@@ -880,6 +891,10 @@ enum PayoutStatus {
 }
 
 model PayoutRequest {
+  bankReference String? @unique
+  investigationReason String?
+  investigationAt DateTime?
+  investigationById String?
   id       String       @id @default(uuid())
   sellerId String
   // Same convention as Store.sellerId / Wallet.userId — the seller IS a
@@ -1078,6 +1093,7 @@ model SellerPayoutLiability {
 //   PLATFORM_LEDGER_OWNER_ID = "PLATFORM"
 
 enum LedgerAccountOwnerType {
+  REFUND_CLEARING
   CUSTOMER_WALLET          // ownerId = User.id (the customer). Funded by PaymentRefund credits.
   SELLER_WALLET            // ownerId = User.id (== Store.sellerId). Funded by settlement earnings.
   PLATFORM_REVENUE         // ownerId = PLATFORM_LEDGER_OWNER_ID. Commission accrual.
@@ -1117,6 +1133,8 @@ enum LedgerDirection {
 // eventId (a PayoutRequest.id) in a later phase — never one generic
 // "PayoutRequest event" identity for every stage (design doc §7, Decision 5).
 enum LedgerEventType {
+  REFUND_HOLD
+  REFUND_RELEASE
   PAYMENT_CONFIRMED
   SETTLEMENT
   REFUND
@@ -1145,6 +1163,7 @@ enum LedgerEventType {
 // A financial account in the double-entry sense — NOT the existing Wallet
 // model, and not wired to it in this phase. See design doc §5.
 model Account {
+  walletBinding AccountWallet?
   id        String                 @id @default(uuid())
   ownerType LedgerAccountOwnerType
   // User.id for CUSTOMER_WALLET/SELLER_WALLET; PLATFORM_LEDGER_OWNER_ID
@@ -1192,6 +1211,7 @@ model Account {
 // later phase, not by anything in this schema (Postgres has no native
 // per-group balance CHECK). See design doc §5, §7, §10.
 model Journal {
+  postingTransaction String? @default(dbgenerated("(txid_current())::text"))
   id        String          @id @default(uuid())
   eventType LedgerEventType
   // The domain id this Journal represents — Payment.id / OrderItemSettlement.id
@@ -1436,4 +1456,55 @@ model AdminActivityLog {
 
   @@index([createdAt])
   @@map("admin_activity_log")
+}
+// The account's balance and entries are the only wallet balance and history.
+enum WalletSide {
+  CUSTOMER
+  SELLER
+}
+
+model AccountWallet {
+  payments Payment[]
+  id        String @id @default(uuid())
+  userId    String
+  user      User @relation(fields: [userId], references: [id], onDelete: Restrict)
+  side      WalletSide
+  currency  String @default("TMN")
+  // The original signed Ledger position, never a guess about legacy ownership.
+  cutoverBalance Decimal @default(0) @db.Decimal(20, 0)
+  accountId String @unique
+  account   Account @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  @@unique([userId, side, currency])
+  @@map("account_wallets")
+}
+
+model LegacyWalletReview {
+  userId       String @id
+  user         User @relation(fields: [userId], references: [id], onDelete: Restrict)
+  walletId     String? @unique
+  snapshot     Decimal? @db.Decimal(12, 0)
+  historyCount BigInt
+  capturedAt   DateTime @default(now())
+  evidence     String?
+  firstReviewer String?
+  secondReviewer String?
+  releasedAt   DateTime?
+  @@map("legacy_wallet_reviews")
+}
+
+model RefundObligation {
+  id          String @id @default(uuid())
+  paymentId   String
+  payment     Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  amount      Decimal @db.Decimal(12, 0)
+  origin      PaymentRefundOrigin?
+  sourceKey   String @unique
+  evidence    Json?
+  requestedById String
+  createdAt   DateTime @default(now())
+  completedAt DateTime?
+  reviewRequired Boolean @default(false)
+  attempts    PaymentRefund[]
+  @@index([paymentId, completedAt])
+  @@map("refund_obligations")
 }

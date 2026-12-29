@@ -1,3 +1,4 @@
+const wallets = require('../ledger/wallets');
 const crypto = require('crypto');
 const { Prisma } = require('@prisma/client');
 const { prisma } = require('../../config/database');
@@ -6,8 +7,10 @@ const logger = require('../../utils/logger');
 const { pushNotification } = require('../notifications/notifications.service');
 const { logAdminActivity } = require('../admin/admin.service');
 const gatewayProvider = require('./gateway.provider');
-const { getSellerAvailableFunds, isRefundAfterOpening } = require('../ledger/seller-funds');
-const { LEDGER_CURRENCY } = require('../ledger/ledger.constants');
+const { getSellerAvailableFunds } = require('../ledger/seller-funds');
+const { refundHold } = require('../ledger/refund-hold');
+const { getOutstandingLiabilityTotal } = require('../payout-liabilities/payout-liabilities.service');
+const { openObligation, completeObligation, sameAttempt } = require('./obligations');
 const { runSerializable } = require('../../utils/serializable');
 const {
   postPaymentConfirmed, postWalletPaymentConfirmed, postRefund, postPaymentReversed,
@@ -27,13 +30,19 @@ async function notifyAfterCommit(paymentId, notification) {
 }
 
 async function payWithWallet(orderId, userId) {
-  // Serializable: the seller-funds read and the wallet debit must see one state.
+  // The order ID is the stable wallet payment intent.
   return runSerializable(async (tx) => {
     // Everything the payment depends on is re-read inside each attempt.
     const order = await tx.order.findUnique({ where: { id: orderId } });
     if (!order) throw ApiError.notFound('سفارش یافت نشد');
     if (order.userId !== userId) throw ApiError.forbidden('این سفارش متعلق به شما نیست');
 
+    if (order.status !== 'PENDING') {
+      const prior = await tx.payment.findFirst({
+        where: { orderId, method: 'WALLET', status: 'SUCCESS', amount: order.total, walletAccountId: { not: null } },
+      });
+      if (prior) return { ...prior, replayed: true };
+    }
     // Atomic claim: order flips PENDING -> CONFIRMED only if it's still
     // PENDING. A concurrent duplicate request for the same order (double
     // form submit, retried click) loses this race instead of both debiting
@@ -43,44 +52,12 @@ async function payWithWallet(orderId, userId) {
     });
     if (claimed.count === 0) throw ApiError.conflict('این سفارش قبلاً پرداخت شده یا در وضعیت دیگری است');
 
-    // Atomic debit: the previous implementation did findUnique (read balance)
-    // then a separate update({decrement}) (write) — a read-check-write that
-    // is not atomic under Postgres's default Read Committed isolation. Two
-    // concurrent payWithWallet calls for two different orders could both
-    // read the same starting balance, both see it as "enough", and both
-    // proceed to decrement, driving balance negative. This single
-    // conditional updateMany (balance: {gte: amount}) makes "is there enough
-    // balance" and "debit it" one atomic database operation — the same
-    // compare-and-swap pattern already used for stock (checkout, see
-    // orders.service.js) and for the order/payment status claims above and
-    // in confirmGateway(). Wallet.userId is @unique, so this always targets
-    // at most one row.
-    //
-    // Not-found and insufficient-balance are intentionally not
-    // distinguished here (same as before): whether the wallet is missing or
-    // its balance is too low, count will be 0 and the same message is
-    // thrown, preserving the exact error behavior of the prior
-    // implementation.
-    // Funds recorded in this user's SELLER_WALLET Ledger account are not
-    // spendable as customer money. Seller money that was never journalled there
-    // is NOT protected: it cannot be told apart in the shared wallet (F4, open).
-    const sellerFunds = Prisma.Decimal.max(0, await getSellerAvailableFunds(tx, userId, { forCustomerSpend: true }));
-    const debited = await tx.wallet.updateMany({
-      where: { userId, balance: { gte: sellerFunds.plus(order.total) } },
-      data: { balance: { decrement: order.total } },
-    });
-    if (debited.count !== 1) {
-      throw ApiError.badRequest('موجودی کیف پول کافی نیست');
-    }
-    const wallet = await tx.wallet.findUnique({ where: { userId } });
-    await tx.walletTransaction.create({
-      data: {
-        walletId: wallet.id, type: 'DEBIT', amount: order.total, reason: `پرداخت سفارش ${order.orderNumber}`, refId: order.id,
-      },
-    });
+    await wallets.checkOrderBuyer(tx, order);
+    const { account, frozen, available } = await wallets.readWallet(tx, userId, 'CUSTOMER');
+    if (frozen || available.lt(order.total)) throw ApiError.badRequest('موجودی قابل استفاده کافی نیست');
     const payment = await tx.payment.create({
       data: {
-        orderId: order.id, method: 'WALLET', amount: order.total, status: 'SUCCESS', paidAt: new Date(),
+        orderId: order.id, walletAccountId: account.id, method: 'WALLET', amount: order.total, status: 'SUCCESS', paidAt: new Date(),
       },
     });
 
@@ -91,7 +68,7 @@ async function payWithWallet(orderId, userId) {
     // Payment.id (see ledger.constants.js's EVENT_ACCOUNT_MAP comment).
     await postWalletPaymentConfirmed(tx, {
       eventId: payment.id,
-      actorId: null,
+      actorId: userId,
       customerId: userId,
       amount: order.total,
     });
@@ -119,6 +96,7 @@ async function initGatewayPayment(order) {
   return prisma.$transaction(async (tx) => {
     // Lock the order row and re-check PENDING, so no new attempt can be
     // opened for an order that was just paid or cancelled.
+    await wallets.checkOrderBuyer(tx, order);
     const stillPending = await tx.order.updateMany({ where: { id: order.id, status: 'PENDING' }, data: { status: 'PENDING' } });
     if (stillPending.count === 0) throw ApiError.conflict('این سفارش قبلاً پرداخت شده یا در وضعیت دیگری است');
 
@@ -150,11 +128,11 @@ async function pay(userId, { orderId, method }) {
   const order = await prisma.order.findUnique({ where: { id: orderId } });
   if (!order) throw ApiError.notFound('سفارش یافت نشد');
   if (order.userId !== userId) throw ApiError.forbidden('این سفارش متعلق به شما نیست');
-  if (order.status !== 'PENDING') throw ApiError.conflict('این سفارش قبلاً پرداخت شده یا در وضعیت دیگری است');
+  if (method !== 'WALLET' && order.status !== 'PENDING') throw ApiError.conflict('این سفارش قبلاً پرداخت شده یا در وضعیت دیگری است');
 
   const payment = method === 'WALLET' ? await payWithWallet(order.id, userId) : await initGatewayPayment(order);
 
-  if (payment.status === 'SUCCESS') {
+  if (payment.status === 'SUCCESS' && !payment.replayed) {
     await notifyAfterCommit(payment.id, { icon: 'i-wallet', text: `پرداخت سفارش ${order.orderNumber} با موفقیت انجام شد`, scope: 'USER', targetUserId: userId });
   }
   return payment;
@@ -220,6 +198,7 @@ async function confirmGateway(transactionRef, success) {
     let surplusRefund = null;
 
     if (success) {
+      await wallets.checkOrderBuyer(tx, order);
       // Conditional, not unconditional: the order may already have been
       // cancelled, or paid by another attempt. The charge is still recorded
       // as SUCCESS (money was captured), but the order is never revived —
@@ -285,13 +264,36 @@ async function confirmGateway(transactionRef, success) {
   return prisma.payment.findUnique({ where: { id: payment.id } });
 }
 
-async function getWallet(userId) {
-  const wallet = await prisma.wallet.findUnique({
-    where: { userId },
-    include: { transactions: { orderBy: { createdAt: 'desc' }, take: 50 } },
+async function getWallet(userId, side = 'CUSTOMER', cursor) {
+  if (cursor !== undefined && (typeof cursor !== 'string' || !/^[a-f0-9-]{36}$/i.test(cursor))) {
+    throw ApiError.badRequest('Invalid statement cursor');
+  }
+  return runSerializable(async (tx) => {
+    const wallet = await wallets.readWallet(tx, userId, side);
+    const { account, frozen, underReview, locked } = wallet;
+    if (cursor && !await tx.ledgerEntry.findFirst({ where: { id: cursor, accountId: account.id } })) {
+      throw ApiError.badRequest('Unknown statement cursor');
+    }
+    const rows = await tx.ledgerEntry.findMany({
+      where: { accountId: account.id }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: 51, ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      include: { journal: { select: { eventType: true, eventId: true } } },
+    });
+    let available = wallet.available;
+    let debt = new Prisma.Decimal(0);
+    if (side === 'SELLER') {
+      debt = await getOutstandingLiabilityTotal(tx, userId);
+      available = await wallets.eligibleSeller(tx, userId)
+        ? Prisma.Decimal.max(0, (await getSellerAvailableFunds(tx, userId)).minus(debt)) : new Prisma.Decimal(0);
+    }
+    return {
+      side, currency: account.currency, frozen, underReview, locked, balance: available, ledgerBalance: account.balance, debt,
+      nextCursor: rows.length > 50 ? rows[49].id : null,
+      transactions: rows.slice(0, 50).map(({ id, amount, direction, createdAt, journal }) => ({
+        id, amount, type: direction, createdAt, reason: journal.eventType, refId: journal.eventId,
+      })),
+    };
   });
-  if (!wallet) throw ApiError.notFound('کیف پول یافت نشد');
-  return wallet;
 }
 
 /** Admin-only: lists payments across all users/orders (gated by PAYMENTS_READ_ANY at the route layer). */
@@ -317,12 +319,29 @@ async function listAll({ status, method, page = 1, pageSize = 20 } = {}) {
  * Admin-only: refunds by status. REQUESTED (the default) is the queue of money
  * still owed back through the gateway, oldest first.
  */
+async function listOpenObligations({ page, pageSize }) {
+  const where = { completedAt: null };
+  const [items, total] = await prisma.$transaction([
+    prisma.refundObligation.findMany({
+      where, skip: (page - 1) * pageSize, take: pageSize,
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      include: {
+        payment: { select: { method: true, order: { select: { orderNumber: true } } } },
+        attempts: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1 },
+      },
+    }),
+    prisma.refundObligation.count({ where }),
+  ], { isolationLevel: 'RepeatableRead' });
+  return { items, total, page, pageSize };
+}
+
 async function listRefunds({ status = 'REQUESTED', page = 1, pageSize = 20 } = {}) {
   const where = { status };
   const [items, total] = await Promise.all([
     prisma.paymentRefund.findMany({
       where,
       include: {
+        obligation: true,
         payment: { select: { method: true, status: true, transactionRef: true } },
         order: { select: { orderNumber: true, userId: true, status: true } },
       },
@@ -411,19 +430,19 @@ async function assertNoPendingRefund(tx, paymentId) {
  * clawback (Pass 2) actually completes — never computed here, since this
  * function has no visibility into that clawback.
  */
-async function refundWallet(paymentId, amount, idempotencyKey, actor, origin, tx = prisma, fullRefundableAmount = null) {
+async function refundWallet(paymentId, amount, idempotencyKey, actor, origin, tx = prisma, fullRefundableAmount = null, evidence) {
   if (origin !== 'PRE_DELIVERY_CANCELLATION' && origin !== 'POST_DELIVERY_REFUND') {
     throw ApiError.internal('refundWallet requires an explicit origin (PRE_DELIVERY_CANCELLATION or POST_DELIVERY_REFUND)');
   }
 
   // The lock below only holds inside a transaction, so open one if needed.
   if (tx === prisma) {
-    return prisma.$transaction((t) => refundWallet(paymentId, amount, idempotencyKey, actor, origin, t, fullRefundableAmount));
+    throw ApiError.internal('Wallet refund must include its journal in the order transaction');
   }
   await lockPayment(tx, paymentId);
 
   const existing = await tx.paymentRefund.findUnique({ where: { idempotencyKey } });
-  if (existing) return existing; // Idempotent replay — no second credit, no duplicate row.
+  if (existing) return sameAttempt(existing, paymentId, amount, origin); // Idempotent replay — no second credit, no duplicate row.
 
   const payment = await tx.payment.findUnique({ where: { id: paymentId } });
   if (!payment) throw ApiError.notFound('پرداخت یافت نشد');
@@ -432,27 +451,21 @@ async function refundWallet(paymentId, amount, idempotencyKey, actor, origin, tx
 
   const order = await tx.order.findUnique({ where: { id: payment.orderId } });
 
-  // Atomic credit — same conditional-updateMany pattern as every other
-  // wallet mutation in this codebase (payWithWallet's debit,
-  // orders.service.js#settleDeliveredOrder's seller credit). A missing
-  // wallet (should be impossible) surfaces as count !== 1 and throws,
-  // rolling back the whole refund rather than silently losing the credit.
-  const credited = await tx.wallet.updateMany({
-    where: { userId: order.userId },
-    data: { balance: { increment: amount } },
+  if (payment.method !== 'WALLET') throw ApiError.conflict('Refund method mismatch');
+  const { account } = await wallets.readWallet(tx, order.userId, 'CUSTOMER');
+  const proven = payment.walletAccountId === account.id && await tx.ledgerEntry.findFirst({
+    where: { accountId: account.id, direction: 'DEBIT', amount: payment.amount, currency: account.currency,
+      journal: { eventId: payment.id, eventType: 'PAYMENT_CONFIRMED' } },
   });
-  if (credited.count !== 1) throw ApiError.internal('کیف پول مشتری برای استرداد یافت نشد');
-
-  const wallet = await tx.wallet.findUnique({ where: { userId: order.userId } });
-  await tx.walletTransaction.create({
-    data: {
-      walletId: wallet.id, type: 'CREDIT', amount, reason: `استرداد سفارش ${order.orderNumber}`, refId: payment.id,
-    },
+  const obligation = await openObligation(tx, payment, amount, idempotencyKey, actor, origin, {
+    reviewRequired: !proven, evidence,
   });
+  if (!proven) return obligation;
+  await completeObligation(tx, obligation.id, payment.id, amount);
 
   const refund = await tx.paymentRefund.create({
     data: {
-      paymentId: payment.id,
+      obligationId: obligation.id, paymentId: payment.id,
       orderId: payment.orderId,
       amount,
       status: 'PROCESSED',
@@ -505,28 +518,31 @@ async function refundWallet(paymentId, amount, idempotencyKey, actor, origin, tx
  * seller-wallet clawback completes (this function has no visibility into
  * that clawback, same reasoning as refundWallet).
  */
-async function refundGateway(paymentId, amount, idempotencyKey, actor, origin, tx = prisma) {
+async function refundGateway(paymentId, amount, idempotencyKey, actor, origin, tx = prisma, retryOf) {
   if (origin !== 'PRE_DELIVERY_CANCELLATION' && origin !== 'POST_DELIVERY_REFUND') {
     throw ApiError.internal('refundGateway requires an explicit origin (PRE_DELIVERY_CANCELLATION or POST_DELIVERY_REFUND)');
   }
 
   // The lock below only holds inside a transaction, so open one if needed.
   if (tx === prisma) {
-    return prisma.$transaction((t) => refundGateway(paymentId, amount, idempotencyKey, actor, origin, t));
+    if (origin === 'POST_DELIVERY_REFUND') throw ApiError.internal('Refund requires order transaction');
+    return prisma.$transaction((t) => refundGateway(paymentId, amount, idempotencyKey, actor, origin, t, retryOf));
   }
   await lockPayment(tx, paymentId);
 
   const existing = await tx.paymentRefund.findUnique({ where: { idempotencyKey } });
-  if (existing) return existing;
+  if (existing) return sameAttempt(existing, paymentId, amount, origin);
 
   const payment = await tx.payment.findUnique({ where: { id: paymentId } });
   if (!payment) throw ApiError.notFound('پرداخت یافت نشد');
   if (payment.status !== 'SUCCESS') throw ApiError.conflict('فقط پرداخت موفق قابل استرداد است');
   await assertNoPendingRefund(tx, payment.id);
 
+  if (payment.method !== 'GATEWAY') throw ApiError.conflict('Refund method mismatch');
+  const obligation = await openObligation(tx, payment, amount, idempotencyKey, actor, origin, { retryOf });
   return tx.paymentRefund.create({
     data: {
-      paymentId: payment.id,
+      obligationId: obligation.id, paymentId: payment.id,
       orderId: payment.orderId,
       amount,
       status: 'REQUESTED',
@@ -539,138 +555,25 @@ async function refundGateway(paymentId, amount, idempotencyKey, actor, origin, t
   });
 }
 
-/**
- * Guard for confirming (`posting`) or rejecting a delivered-item GATEWAY refund.
- * Confirming debits the seller's Ledger account and rejecting credits the
- * seller's wallet, both for what was collected when the refund was requested.
- * Refuses, for manual review, unless the records show that:
- *   - that wallet debit exists;
- *   - it is not already part of the account's opening balance;
- *   - (confirming) the account holds enough, so it was funded in the Ledger.
- * A store that collected nothing (full shortfall) needs no proof.
- */
-async function assertSellerEffectsProvable(tx, refund, { posting }) {
-  const reversals = await tx.orderItemSettlementReversal.findMany({
-    where: { refundId: refund.id },
-    include: { settlement: { include: { store: { select: { sellerId: true } } } } },
-  });
-  const liabilities = await tx.sellerPayoutLiability.findMany({ where: { refundId: refund.id } });
-
-  const stores = new Map(); // storeId -> { sellerId, collected, settlementIds }
-  reversals.forEach((reversal) => {
-    const { storeId } = reversal.settlement;
-    const store = stores.get(storeId)
-      || { sellerId: reversal.settlement.store.sellerId, collected: new Prisma.Decimal(0), settlementIds: [] };
-    store.collected = store.collected.plus(reversal.refundedSellerEarning);
-    store.settlementIds.push(reversal.settlementId);
-    stores.set(storeId, store);
-  });
-  liabilities.forEach((liability) => {
-    const store = stores.get(liability.storeId);
-    if (store) store.collected = store.collected.minus(liability.originalAmount ?? liability.amount);
-  });
-
-  const refuse = (why) => {
-    logger.warn(`PaymentRefund ${refund.id}: seller effects cannot be established (${why}); left REQUESTED for manual review`);
-    throw ApiError.conflict('سوابق مالی فروشنده برای این استرداد قطعی نیست؛ نیاز به بررسی دستی دارد');
-  };
-
-  const sellers = new Map(); // sellerId -> { collected, settlementIds }
-  // eslint-disable-next-line no-restricted-syntax
-  for (const [storeId, { sellerId, collected, settlementIds }] of stores) {
-    if (!collected.greaterThan(0)) continue; // eslint-disable-line no-continue
-    // eslint-disable-next-line no-await-in-loop
-    const debit = await tx.walletTransaction.findFirst({
-      where: {
-        wallet: { userId: sellerId }, type: 'DEBIT', refId: storeId, amount: collected,
-      },
-    });
-    if (!debit) refuse('NO_MATCHING_WALLET_DEBIT');
-    const seller = sellers.get(sellerId) || { collected: new Prisma.Decimal(0), settlementIds: [] };
-    seller.collected = seller.collected.plus(collected);
-    seller.settlementIds.push(...settlementIds);
-    sellers.set(sellerId, seller);
-  }
-
-  // eslint-disable-next-line no-restricted-syntax
-  for (const [sellerId, { collected, settlementIds }] of sellers) {
-    // eslint-disable-next-line no-await-in-loop
-    const account = await tx.account.findUnique({
-      where: { ownerType_ownerId_currency: { ownerType: 'SELLER_WALLET', ownerId: sellerId, currency: LEDGER_CURRENCY } },
-    });
-    if (account) {
-      // eslint-disable-next-line no-await-in-loop
-      const opening = await tx.journal.findUnique({
-        where: { eventType_eventId: { eventType: 'OPENING_BALANCE', eventId: `OPENING_BALANCE:${account.id}` } },
-      });
-      // eslint-disable-next-line no-await-in-loop
-      if (opening && !(await isRefundAfterOpening(tx, account.id, settlementIds))) refuse('MAY_BE_IN_OPENING_BALANCE');
-    }
-    if (posting && (!account || new Prisma.Decimal(account.balance).lessThan(collected))) refuse('SELLER_ACCOUNT_NOT_FUNDED');
-  }
-}
-
-/**
- * Admin-only manual confirmation that a GATEWAY refund actually happened
- * on the gateway's side (no gateway webhook exists for this — see
- * refundGateway's comment). Atomic claim (updateMany REQUESTED ->
- * PROCESSED) so two concurrent "mark processed" calls for the same refund
- * can only succeed once; the loser gets back the already-processed row as
- * a graceful no-op instead of double-counting toward the payment total.
- *
- * P2.4 — this is also the ONLY place a GATEWAY refund's Ledger event is
- * posted (never at refund-request time in refundWallet/refundGateway — see
- * their own doc comments): only the caller that actually wins the
- * REQUESTED -> PROCESSED claim above may post, and it branches strictly on
- * the PERSISTED refund.origin / refund.ledgerStatus — never inferred from
- * current OrderItemSettlement/Wallet.balance state (see
- * payments.service.js#refundWallet's `origin`/`ledgerStatus` doc comment
- * and PaymentRefundOrigin/PaymentRefundLedgerStatus's own schema.prisma
- * comments):
- *
- *   - origin === 'PRE_DELIVERY_CANCELLATION': no settlement to reverse —
- *     posts PAYMENT_REVERSED (GATEWAY leg), eventId = Payment.id, then
- *     flips ledgerStatus -> 'POSTED'.
- *   - origin === 'POST_DELIVERY_REFUND' && (ledgerStatus === 'POSTABLE' ||
- *     ledgerStatus === 'SHORTFALL_HELD'):
- *     [P2.9 — Model C, P2.8 Finding A] Cases A and B are now ONE branch —
- *     previously POSTABLE posted a clean REFUND and SHORTFALL_HELD posted
- *     nothing at all (P2.8 Finding A: the entire journal, including the
- *     clean legs, was lost). Reconstructs each STORE's requested clawback
- *     (summed from the OrderItemSettlementReversal rows THIS refund
- *     created, grouped by settlement.storeId — never recomputed from
- *     current wallet state), looks up that exact (refund.id, storeId)'s
- *     SellerPayoutLiability row if one exists, and uses its IMMUTABLE
- *     `originalAmount` (never the mutable, possibly-already-partially-
- *     recovered `amount`) to split requestedAmount into
- *     collectedAmount/shortfallAmount per store — see F2/originalAmount's
- *     own doc comments for why store-scoping (not seller-scoping) and
- *     originalAmount (not amount) are both required for this to be
- *     correct after arbitrary delay and arbitrary intervening partial
- *     recovery. Posts REFUND with the resulting per-store legs (a store
- *     with no liability row simply has shortfallAmount = 0, reproducing
- *     the old Case A shape exactly; the credit goes to
- *     PAYMENT_GATEWAY_CLEARING, not CUSTOMER_WALLET), links every liability created by
- *     this refund to its own PLATFORM_RECEIVABLE LedgerEntry, then flips
- *     ledgerStatus -> 'POSTED' either way.
- *   - origin/ledgerStatus NULL (legacy row, created before P2.4): money
- *     movement above is NOT blocked by this — only the automated Ledger
- *     posting is skipped, logged for manual reconciliation rather than
- *     guessed.
- */
-async function markGatewayRefundProcessed(refundId, actor) {
+// Confirm external execution and consume this refund’s exact hold.
+async function markGatewayRefundProcessed(refundId, actor, reference) {
+  const externalReference = typeof reference === 'string' && reference.trim();
+  if (!externalReference || externalReference.length > 200) throw ApiError.badRequest('شناسه استرداد الزامی است');
   return runSerializable(async (tx) => {
     const claimed = await tx.paymentRefund.updateMany({
       where: { id: refundId, status: 'REQUESTED' },
-      data: { status: 'PROCESSED', processedAt: new Date() },
+      data: { status: 'PROCESSED', processedAt: new Date(), externalReference, decidedAt: new Date(), decidedById: actor.id },
     });
 
     let refund = await tx.paymentRefund.findUnique({ where: { id: refundId } });
     if (!refund) throw ApiError.notFound('درخواست استرداد یافت نشد');
     if (refund.status === 'FAILED') throw ApiError.conflict('این درخواست استرداد قبلاً رد شده است');
+    if (refund.externalReference !== externalReference) throw ApiError.conflict('Refund reference mismatch');
     if (claimed.count === 0) return refund; // Already PROCESSED — no-op, no second Ledger posting.
 
     const payment = await tx.payment.findUnique({ where: { id: refund.paymentId } });
+    if (payment.method !== 'GATEWAY' || !refund.ledgerStatus) throw ApiError.conflict('Refund requires review');
+    await completeObligation(tx, refund.obligationId, payment.id, refund.amount);
     const order = await tx.order.findUnique({ where: { id: refund.orderId } });
     // Lock the payment row so that concurrent confirmations of two partial
     // refunds cannot both miss each other in the sum below.
@@ -697,7 +600,7 @@ async function markGatewayRefundProcessed(refundId, actor) {
       });
       refund = await tx.paymentRefund.update({ where: { id: refund.id }, data: { ledgerStatus: 'POSTED' } });
     } else if (refund.origin === 'POST_DELIVERY_REFUND' && (refund.ledgerStatus === 'POSTABLE' || refund.ledgerStatus === 'SHORTFALL_HELD')) {
-      await assertSellerEffectsProvable(tx, refund, { posting: true });
+
 
       // Case A — [P2.9 — Model C, P2.8 Finding A] reconstruct seller/
       // commission reversal amounts from the OrderItemSettlementReversal
@@ -777,7 +680,10 @@ async function markGatewayRefundProcessed(refundId, actor) {
         };
       });
 
+      const held = await refundHold(tx, refund.id, actor.id, sellerRefunds, 'consume');
+      if (held !== refund.ledgerHold) throw ApiError.conflict('Refund hold mismatch');
       const { receivableEntryByStoreId } = await postRefund(tx, {
+        held,
         eventId: refund.id,
         actorId: null,
         viaGateway: true,
@@ -810,19 +716,10 @@ async function markGatewayRefundProcessed(refundId, actor) {
 
       refund = await tx.paymentRefund.update({ where: { id: refund.id }, data: { ledgerStatus: 'POSTED' } });
     } else {
-      // Case D — legacy row: origin and/or ledgerStatus is NULL, meaning
-      // this PaymentRefund predates the P2.4 columns. Do NOT infer origin
-      // from settlement existence, and do NOT infer shortfall from current
-      // Wallet.balance — both are exactly the guesses this design forbids.
-      // The money-movement transition above still applies unmodified;
-      // only the automated Ledger posting is skipped here, flagged for
-      // manual reconciliation via the existing logging convention.
-      logger.warn(`markGatewayRefundProcessed: PaymentRefund ${refund.id} has no origin/ledgerStatus (pre-P2.4 legacy row) — REQUESTED->PROCESSED transition applied normally, but no Ledger journal was posted; needs manual reconciliation`);
+      throw ApiError.conflict('Refund accounting requires review');
     }
 
-    return refund;
-  }).then(async (refund) => {
-    await logAdminActivity(actor.id, `تأیید دستی استرداد درگاه پرداخت ${refund.id}`);
+    await logAdminActivity(actor.id, `تأیید دستی استرداد درگاه پرداخت ${refund.id}`, { refundId }, tx);
     return refund;
   });
 }
@@ -831,8 +728,8 @@ async function markGatewayRefundProcessed(refundId, actor) {
  * Admin-only: the gateway DEFINITIVELY did not perform this refund. A pending or
  * unknown provider outcome must stay REQUESTED. In one transaction:
  * REQUESTED -> FAILED, seller clawbacks are credited back and the refund's
- * liabilities are closed. No Journal is posted, because a GATEWAY
- * refund posts nothing before confirmation. Its reversal rows are kept for
+ * liabilities are closed. REFUND_RELEASE reverses any S2 hold. The
+ * customer obligation remains open. Its reversal rows are kept for
  * audit and ignored by refundDeliveredOrder, so the items are refundable again.
  *
  * Cancellation and surplus-capture refunds have no seller effects.
@@ -845,7 +742,7 @@ async function rejectGatewayRefund(refundId, reason, actor) {
   const result = await runSerializable(async (tx) => {
     const claimed = await tx.paymentRefund.updateMany({
       where: { id: refundId, status: 'REQUESTED', origin: { in: ['PRE_DELIVERY_CANCELLATION', 'POST_DELIVERY_REFUND'] } },
-      data: { status: 'FAILED', reason: reason || 'استرداد درگاه پرداخت رد شد' },
+      data: { status: 'FAILED', decidedAt: new Date(), decidedById: actor.id, reason: reason || 'استرداد درگاه پرداخت رد شد' },
     });
 
     const refund = await tx.paymentRefund.findUnique({ where: { id: refundId } });
@@ -857,22 +754,8 @@ async function rejectGatewayRefund(refundId, reason, actor) {
       throw ApiError.conflict('این استرداد قدیمی است و نیاز به تطبیق دستی دارد');
     }
 
-    if (refund.origin === 'POST_DELIVERY_REFUND') await assertSellerEffectsProvable(tx, refund, { posting: false });
-
-    const order = await tx.order.findUnique({ where: { id: refund.orderId } });
-    const reversals = await tx.orderItemSettlementReversal.findMany({
-      where: { refundId: refund.id },
-      include: { settlement: { include: { store: { select: { sellerId: true } } } } },
-    });
-    const storeTotals = new Map(); // storeId -> { sellerId, amount }
-    reversals.forEach((reversal) => {
-      const { storeId } = reversal.settlement;
-      const total = storeTotals.get(storeId)
-        || { sellerId: reversal.settlement.store.sellerId, amount: new Prisma.Decimal(0) };
-      total.amount = total.amount.plus(reversal.refundedSellerEarning);
-      storeTotals.set(storeId, total);
-    });
-
+    const obligation = refund.obligationId && await tx.refundObligation.findUnique({ where: { id: refund.obligationId } });
+    if (!obligation || obligation.reviewRequired || obligation.completedAt) throw ApiError.conflict('Refund requires review');
     const liabilities = await tx.sellerPayoutLiability.findMany({ where: { refundId: refund.id } });
     // eslint-disable-next-line no-restricted-syntax
     for (const liability of liabilities) {
@@ -887,31 +770,21 @@ async function rejectGatewayRefund(refundId, reason, actor) {
       if (closed.count !== 1) {
         throw ApiError.conflict('بدهی این استرداد قبلاً تغییر کرده است؛ نیاز به تطبیق دستی دارد');
       }
-      const total = storeTotals.get(liability.storeId);
-      total.amount = total.amount.minus(liability.originalAmount);
     }
-
-    // What remains per store is exactly what was taken from the wallet.
-    // eslint-disable-next-line no-restricted-syntax
-    for (const [storeId, { sellerId, amount }] of storeTotals) {
-      if (!amount.greaterThan(0)) continue; // eslint-disable-line no-continue
-      // eslint-disable-next-line no-await-in-loop
-      const credited = await tx.wallet.updateMany({ where: { userId: sellerId }, data: { balance: { increment: amount } } });
-      if (credited.count !== 1) throw ApiError.internal('کیف پول فروشنده برای بازگشت وجه یافت نشد');
-      // eslint-disable-next-line no-await-in-loop
-      const wallet = await tx.wallet.findUnique({ where: { userId: sellerId } });
-      // eslint-disable-next-line no-await-in-loop
-      await tx.walletTransaction.create({
-        data: {
-          walletId: wallet.id, type: 'CREDIT', amount, reason: `بازگشت وجه به‌دلیل رد استرداد سفارش ${order.orderNumber}`, refId: storeId,
-        },
+    if (refund.ledgerHold) {
+      const entries = await tx.ledgerEntry.findMany({
+        where: { journal: { eventType: 'REFUND_HOLD', eventId: refund.id }, direction: 'DEBIT' },
+        include: { account: true },
       });
+      const held = await refundHold(tx, refund.id, actor.id, entries.map((e) => ({
+        sellerId: e.account.ownerId, collectedAmount: e.amount,
+      })), 'release');
+      if (!held) throw ApiError.conflict('Missing refund hold');
     }
-
+    await logAdminActivity(actor.id, `رد استرداد درگاه پرداخت ${refund.id}`, { refundId }, tx);
     return { refund, rejected: true };
   });
 
-  if (result.rejected) await logAdminActivity(actor.id, `رد استرداد درگاه پرداخت ${result.refund.id}`);
   return result.refund;
 }
 
@@ -936,14 +809,14 @@ async function retryCancellationRefund(refundId, idempotencyKey, actor) {
       throw ApiError.conflict('مبلغ استرداد از مبلغ باقیمانده بیشتر است');
     }
 
-    const refund = await refundGateway(payment.id, source.amount, storedKey, actor, 'PRE_DELIVERY_CANCELLATION', tx);
+    const refund = await refundGateway(payment.id, source.amount, storedKey, actor, 'PRE_DELIVERY_CANCELLATION', tx, source.id);
+    await logAdminActivity(actor.id, `درخواست مجدد استرداد ${refundId}`, { refundId }, tx);
     return { refund, replayed: false };
   });
 
-  if (!result.replayed) await logAdminActivity(actor.id, `درخواست مجدد استرداد ${refundId}`);
   return result.refund;
 }
 
 module.exports = {
-  pay, confirmGateway, getWallet, listAll, refundWallet, refundGateway, markGatewayRefundProcessed, rejectGatewayRefund, retryCancellationRefund, listRefunds,
+  listOpenObligations, pay, confirmGateway, getWallet, listAll, refundWallet, refundGateway, markGatewayRefundProcessed, rejectGatewayRefund, retryCancellationRefund, listRefunds,
 };

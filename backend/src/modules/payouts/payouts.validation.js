@@ -4,7 +4,7 @@ const { z } = require('zod');
 // units) — same convention as products.validation.js's price field, but
 // with .int() added since payout amounts, unlike prices, are always whole
 // numbers at the DB level (Decimal(x, 0)).
-const amountSchema = z.number().int('مبلغ برداشت باید عدد صحیح باشد').positive('مبلغ برداشت باید بزرگ‌تر از صفر باشد');
+const amountSchema = z.number().max(999999999999).int('مبلغ برداشت باید عدد صحیح باشد').positive('مبلغ برداشت باید بزرگ‌تر از صفر باشد');
 
 // Iranian Sheba (IBAN): "IR" + 24 digits, 26 chars total.
 const ibanSchema = z.string().regex(/^IR\d{24}$/, 'شماره شبا نامعتبر است (فرمت صحیح: IR به همراه ۲۴ رقم)');
@@ -18,11 +18,8 @@ const createPayoutSchema = z.object({
   bankIban: ibanSchema,
   bankCardNumber: cardNumberSchema.optional(),
   bankName: z.string().min(2).max(60).optional(),
-  // Optional client-supplied idempotency key so a retried/double-submitted
-  // request is a safe no-op instead of reserving the amount twice — see
-  // payouts.service.js#createPayout. The service generates one itself when
-  // this is omitted.
-  idempotencyKey: z.string().uuid('کلید idempotency نامعتبر است').optional(),
+  // Required across retries, including response loss.
+  idempotencyKey: z.string().uuid('کلید idempotency نامعتبر است'),
 });
 
 const rejectPayoutSchema = z.object({

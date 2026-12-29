@@ -1,3 +1,4 @@
+const wallets = require('../ledger/wallets');
 const { prisma } = require('../../config/database');
 const ApiError = require('../../utils/ApiError');
 const { hashPassword, comparePassword } = require('../../utils/password');
@@ -260,7 +261,7 @@ async function createStaffUser({ name, mobile, password }, roleKey, actor) {
       data: { name, mobile, passwordHash, roleId: role.id },
       include: { role: true },
     });
-    await tx.wallet.create({ data: { userId: createdUser.id } });
+    await wallets.provision(tx, createdUser.id, 'CUSTOMER');
     return createdUser;
   });
   await logAdminActivity(actor.id, `ایجاد حساب ${roleKey} جدید: ${name}`);

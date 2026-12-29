@@ -1,8 +1,8 @@
 const { prisma } = require('../../config/database');
 
 /** Append-only audit trail — mirrors the frontend's jm_admin_activity_log, used by the admin overview "آخرین فعالیت‌ها" feed. */
-async function logAdminActivity(actorId, action, meta = null) {
-  return prisma.adminActivityLog.create({ data: { actorId, action, meta } });
+async function logAdminActivity(actorId, action, meta = null, db = prisma) {
+  return db.adminActivityLog.create({ data: { actorId, action, meta } });
 }
 
 async function getActivityLog({ take = 50 } = {}) {

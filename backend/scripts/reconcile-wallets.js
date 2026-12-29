@@ -5,20 +5,8 @@
  * Prints JSON. Exit code: 0 clean, 1 findings or
  * manual review items, 2 the check itself failed.
  *
- * CUSTOMER_WALLET and SELLER_WALLET are reconciled separately; their balances
- * are never added together. The schema has one Wallet per user, so each
- * WalletTransaction row is attributed to a side by the record its refId points
- * to, and compared only with that side's Ledger account. Wallet.balance is only
- * compared with the wallet's own history.
- *
- * A REQUESTED gateway refund of delivered items has already debited the seller
- * wallet but posts its Journal on confirmation; it is added back to the seller
- * history before comparing.
- *
- * Timestamps cannot show whether a movement is inside an opening balance, so
- * opened wallets and accounts are compared with their whole history. If that
- * does not match, the difference goes to `manualReview`: which rows the opening
- * covers is not guessed, and no money is assigned to either side.
+ * S2 checks account bindings and the signed ledger independently.
+ * Frozen history is evidence only and cannot explain post-cutover entries.
  *
  * `findings` need action. `manualReview` needs a person to establish what
  * happened. `info` is context: records older than the first live Journal, legacy
@@ -98,7 +86,7 @@ async function reconcile(tx) {
   journals.forEach((j) => {
     const net = j.entries.reduce((sum, e) => sum.plus(signed(e.direction, e.amount)), D(0));
     j.entries.forEach((e) => addTo(entryNet, e.accountId, signed(e.direction, e.amount)));
-    if (j.entries.length < 2 || !net.isZero() || j.entries.some((e) => e.currency !== j.currency)) {
+    if (j.entries.length < 2 || !net.isZero() || j.entries.some((e) => e.currency !== j.currency || accountById.get(e.accountId)?.currency !== e.currency || e.currency !== 'TMN')) {
       report(findings, 'UNBALANCED_OR_INCOMPLETE_JOURNAL', { journalId: j.id, eventType: j.eventType });
     }
 
@@ -108,6 +96,8 @@ async function reconcile(tx) {
       case 'PAYMENT_CONFIRMED': hasSource = ['SUCCESS', 'REFUNDED'].includes(payments.get(id)?.status); break;
       case 'PAYMENT_REVERSED': hasSource = [...refunds.values()].some((r) => r.paymentId === id && r.status === 'PROCESSED' && r.origin !== 'POST_DELIVERY_REFUND'); break;
       case 'SETTLEMENT': hasSource = settlements.has(id); break;
+      case 'REFUND_HOLD': hasSource = refunds.get(id)?.ledgerHold; break;
+      case 'REFUND_RELEASE': hasSource = refunds.get(id)?.ledgerHold && refunds.get(id).status === 'FAILED'; break;
       case 'REFUND': hasSource = refunds.get(id)?.status === 'PROCESSED'; break;
       case 'PAYOUT_RESERVE': hasSource = payouts.has(id); break;
       case 'PAYOUT_RELEASE': hasSource = ['REJECTED', 'FAILED'].includes(payouts.get(id)?.status); break;
@@ -144,6 +134,25 @@ async function reconcile(tx) {
   });
 
   refunds.forEach((r) => {
+    if (r.ledgerHold) {
+      const bySeller = new Map();
+      for (const rev of r.reversals) {
+        const seller = stores.get(settlements.get(rev.settlementId)?.storeId)?.sellerId;
+        if (!seller) report(findings, 'UNKNOWN_HOLD_OWNER', { refundId: r.id });
+        else addTo(bySeller, seller, rev.refundedSellerEarning);
+      }
+      r.liabilities.forEach((l) => addTo(bySeller, l.sellerId, D(l.originalAmount ?? l.amount).negated()));
+      let held = D(0);
+      bySeller.forEach((value, seller) => {
+        held = held.plus(value);
+        expectLeg(r.createdAt, 'REFUND_HOLD', r.id, SELLER, seller, value.negated());
+        if (r.status === 'FAILED') expectLeg(r.createdAt, 'REFUND_RELEASE', r.id, SELLER, seller, value);
+      });
+      expectLeg(r.createdAt, 'REFUND_HOLD', r.id, 'REFUND_CLEARING', r.id, held);
+      if (r.status !== 'REQUESTED') {
+        expectLeg(r.createdAt, r.status === 'FAILED' ? 'REFUND_RELEASE' : 'REFUND', r.id, 'REFUND_CLEARING', r.id, held.negated());
+      }
+    }
     if (r.status !== 'PROCESSED') return;
     const payment = payments.get(r.paymentId);
     const userId = orders.get(r.orderId)?.userId;
@@ -177,33 +186,36 @@ async function reconcile(tx) {
       else addTo(collected, sellerId, reversal.refundedSellerEarning);
     });
     r.liabilities.forEach((l) => addTo(collected, l.sellerId, D(l.originalAmount ?? l.amount).negated()));
-    if (journal('REFUND', r.id)) {
+    if (!r.ledgerHold && journal('REFUND', r.id)) {
       collected.forEach((amount, sellerId) => expectLeg(at, 'REFUND', r.id, SELLER, sellerId, amount.negated()));
     }
   });
 
   payouts.forEach((p) => {
     const amount = D(p.amount);
+    if (['REQUESTED', 'APPROVED'].includes(p.status) && !journal('PAYOUT_RESERVE', p.id)?.postingTransaction) {
+      report(manualReview, 'LEGACY_RESERVATION', { payoutId: p.id });
+    }
+    if (p.status === 'APPROVED' && p.investigationAt) report(manualReview, 'UNKNOWN_BANK_OUTCOME', { payoutId: p.id });
     expectLeg(p.createdAt, 'PAYOUT_RESERVE', p.id, SELLER, p.sellerId, amount.negated());
     // Without a reservation there is correctly no release to expect.
     if (['REJECTED', 'FAILED'].includes(p.status) && journal('PAYOUT_RESERVE', p.id)) expectLeg(p.updatedAt, 'PAYOUT_RELEASE', p.id, SELLER, p.sellerId, amount);
     if (p.status === 'PROCESSED') expectLeg(p.updatedAt, 'PAYOUT_PROCESSED', p.id, 'PAYOUT_CLEARING', null, amount.negated());
   });
 
-  // Each recovery recorded in wallet history must be in the Ledger in full.
-  const recoveredHistory = new Map();
-  history.filter((t) => t.type === 'DEBIT' && liabilities.has(t.refId)).forEach((t) => addTo(recoveredHistory, t.refId, t.amount));
+  // Compare all recoveries with original principal less current debt.
   const recoveredLedger = new Map();
   journals.filter((j) => j.eventType === 'LIABILITY_RECOVERY').forEach((j) => {
     const liability = liabilities.get(j.eventId.split(':')[1]);
     if (liability) addTo(recoveredLedger, liability.id, legs(j, SELLER, liability.sellerId).negated());
   });
-  new Set([...recoveredHistory.keys(), ...recoveredLedger.keys()]).forEach((liabilityId) => {
-    const inHistory = recoveredHistory.get(liabilityId) || D(0);
-    const inLedger = recoveredLedger.get(liabilityId) || D(0);
-    if (!inHistory.equals(inLedger)) {
-      report(findings, 'LIABILITY_RECOVERY_MISMATCH', { liabilityId, history: inHistory.toString(), ledger: inLedger.toString() });
+  liabilities.forEach((l) => {
+    if (l.originalAmount == null) {
+      report(manualReview, 'LEGACY_LIABILITY', { liabilityId: l.id });
+      return;
     }
+    const moved = D(l.originalAmount).minus(l.amount);
+    if (!moved.equals(recoveredLedger.get(l.id) || 0)) report(findings, 'LIABILITY_RECOVERY_MISMATCH', { liabilityId: l.id });
   });
 
   // ── Wallet history, attributed to one side ─────────────────────────────
@@ -262,55 +274,55 @@ async function reconcile(tx) {
     else report(findings, 'WALLET_BALANCE_NOT_EXPLAINED_BY_HISTORY', details);
   });
 
-  // Amounts debited from seller wallets that are not journalled yet.
-  const pending = []; // { sellerId, amount }
-  refunds.forEach((r) => {
-    if (r.status !== 'REQUESTED' || r.origin !== 'POST_DELIVERY_REFUND') return;
-    r.reversals.forEach((reversal) => {
-      const sellerId = stores.get(settlements.get(reversal.settlementId)?.storeId)?.sellerId;
-      if (sellerId) pending.push({ sellerId, amount: D(reversal.refundedSellerEarning) });
-      else report(findings, 'INCOMPLETE_RELATION', { reversalId: reversal.id });
-    });
-    r.liabilities.forEach((l) => pending.push({
-      sellerId: l.sellerId, amount: D(l.originalAmount ?? l.amount).negated(),
-    }));
-  });
-
-  // ── Each wallet account on its own ─────────────────────────────────────
-  const sideKeys = new Set(sideRows.keys());
+  const bindings = await tx.accountWallet.findMany();
+  const bound = new Map(bindings.map((w) => [w.accountId, w]));
+  const reviews = await tx.legacyWalletReview.findMany();
+  for (const review of reviews) {
+    if (!review.releasedAt) report(manualReview, 'QUARANTINED_POSITION', { userId: review.userId });
+    if (!review.releasedAt) {
+      for (const w of bindings.filter((row) => row.userId === review.userId)) {
+        const a = accountById.get(w.accountId);
+        if (!a || a.balance.lt(w.cutoverBalance)) report(findings, 'QUARANTINE_DRIFT', { walletId: w.id });
+      }
+    }
+    const old = walletById.get(review.walletId);
+    if (review.walletId && (!old || old.userId !== review.userId || !D(old.balance).eq(review.snapshot)
+        || BigInt(history.filter((t) => t.walletId === old.id).length) !== review.historyCount)) {
+      report(findings, 'LEGACY_SNAPSHOT_DRIFT', { userId: review.userId });
+    }
+  }
+  for (const debt of await tx.refundObligation.findMany({ include: { attempts: true } })) {
+    const paid = debt.attempts.filter((a) => a.status === 'PROCESSED');
+    if (debt.reviewRequired) report(manualReview, 'REFUND_REVIEW', { obligationId: debt.id });
+    else if (paid.length !== Number(Boolean(debt.completedAt))
+      || debt.attempts.some((a) => a.paymentId !== debt.paymentId || !a.amount.eq(debt.amount))) {
+      report(findings, 'REFUND_OBLIGATION_MISMATCH', { obligationId: debt.id });
+    } else if (!debt.completedAt) report(info, 'OUTSTANDING_REFUND', { obligationId: debt.id });
+  }
+  for (const w of bindings) {
+    const a = accountById.get(w.accountId);
+    if (!a || a.currency !== w.currency || a.ownerId !== w.userId || a.ownerType !== `${w.side}_WALLET`) {
+      report(findings, 'WALLET_BINDING_MISMATCH', { walletId: w.id });
+    }
+  }
   accounts.forEach((a) => {
     const fromEntries = entryNet.get(a.id) || D(0);
     if (!D(a.balance).equals(fromEntries)) {
       report(findings, 'ACCOUNT_CACHE_DRIFT', { accountId: a.id, cached: D(a.balance).toString(), fromEntries: fromEntries.toString() });
     }
     if (a.ownerType === CUSTOMER || a.ownerType === SELLER) {
-      sideKeys.add(`${a.ownerType}:${a.ownerId}`);
+      if (!bound.has(a.id)) report(findings, 'UNBOUND_ACCOUNT', { accountId: a.id });
       if (D(a.balance).lessThan(0)) {
         report(findings, 'NEGATIVE_WALLET_ACCOUNT', { ownerType: a.ownerType, userId: a.ownerId, balance: D(a.balance).toString() });
       }
     }
   });
 
-  const walletAccounts = new Map(accounts.map((a) => [`${a.ownerType}:${a.ownerId}`, a]));
-  sideKeys.forEach((key) => {
-    const [side, userId] = key.split(':');
-    const account = walletAccounts.get(key);
-    const opening = account && journal('OPENING_BALANCE', `OPENING_BALANCE:${account.id}`);
-    // Whole history, also for an opened account (see the header).
-    let expected = D(0);
-    (sideRows.get(key) || []).forEach((row) => { expected = expected.plus(signed(row.type, row.amount)); });
-    if (side === SELLER) {
-      pending.filter((p) => p.sellerId === userId).forEach((p) => { expected = expected.plus(p.amount); });
-    }
-    const ledger = account ? D(account.balance) : D(0);
-    if (!ledger.equals(expected)) {
-      const details = {
-        ownerType: side, userId, ledger: ledger.toString(), fromHistory: expected.toString(),
-      };
-      if (opening) report(manualReview, 'OPENED_ACCOUNT_HISTORY_MISMATCH', details);
-      else report(findings, 'WALLET_ACCOUNT_DRIFT', details);
-    }
-  });
+  const reserved = [...payouts.values()].filter((p) => ['REQUESTED', 'APPROVED'].includes(p.status))
+    .reduce((sum, p) => sum.plus(p.amount), D(0));
+  const clearing = accounts.filter((a) => a.ownerType === 'PAYOUT_CLEARING' && a.currency === 'TMN')
+    .reduce((sum, a) => sum.plus(a.balance), D(0));
+  if (!reserved.eq(clearing)) report(findings, 'PAYOUT_CLEARING_DRIFT', { reserved, clearing });
 
   return { findings, manualReview, info };
 }

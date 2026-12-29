@@ -125,28 +125,7 @@ async function recoverSellerLiabilities(tx, sellerId, earningAmount, orderItemSe
       throw ApiError.conflict('بازیابی بدهی فروشنده هم‌زمان با عملیات دیگری در حال انجام است؛ لطفاً دوباره تلاش کنید');
     }
 
-    // eslint-disable-next-line no-await-in-loop
-    const wallet = await tx.wallet.findUnique({ where: { userId: sellerId } });
-    if (!wallet) throw ApiError.internal('کیف پول فروشنده برای بازیابی بدهی یافت نشد');
-
-    // eslint-disable-next-line no-await-in-loop
-    await tx.walletTransaction.create({
-      data: {
-        walletId: wallet.id,
-        type: 'DEBIT',
-        amount: recoverable,
-        reason: `بازیابی خودکار بدهی فروشنده (بدهی ${liability.id}) از محل تسویه سفارش`,
-        refId: liability.id,
-      },
-    });
-
-    // Ledger — LIABILITY_RECOVERY: an additional accounting record, not a
-    // replacement for the WalletTransaction row above. eventId is the
-    // deterministic composite `${orderItemSettlementId}:${liability.id}`
-    // (never liability.id alone), since a single liability may be
-    // partially recovered across multiple future settlements. Posted in
-    // the SAME transaction as the recovery/decrement above.
-    //
+    // History is the recovery journal, keyed by settlement and liability.
     // [P2.9 — Model C, P2.8 Finding A] `receivableBacked` selects
     // postLiabilityRecovery's CREDIT target: a liability whose REFUND
     // Journal posted a PLATFORM_RECEIVABLE claim for it

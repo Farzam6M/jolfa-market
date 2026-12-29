@@ -1,3 +1,4 @@
+const wallets = require('../ledger/wallets');
 const { prisma } = require('../../config/database');
 const ApiError = require('../../utils/ApiError');
 const { logAdminActivity } = require('../admin/admin.service');
@@ -117,6 +118,8 @@ async function adminUpdate(storeId, data) {
 async function createDirect({ name, categoryTag, region, description, logoUrl, mobile, password }, actor) {
   let user;
   let plainPassword = password;
+  let upgradeRole;
+  let createUser;
 
   if (mobile) {
     const existing = await prisma.user.findUnique({ where: { mobile }, include: { role: true } });
@@ -130,7 +133,8 @@ async function createDirect({ name, categoryTag, region, description, logoUrl, m
       const matches = await comparePassword(password, existing.passwordHash);
       if (!matches) throw ApiError.unauthorized('رمز عبور وارد شده با رمز عبور حساب مشتری این شماره مطابقت ندارد');
       const sellerRole = await prisma.role.findUnique({ where: { key: 'SELLER' } });
-      user = await prisma.user.update({ where: { id: existing.id }, data: { roleId: sellerRole.id }, include: { role: true } });
+      user = existing;
+      upgradeRole = sellerRole.id;
     }
   }
 
@@ -143,33 +147,35 @@ async function createDirect({ name, categoryTag, region, description, logoUrl, m
     plainPassword = password || Math.random().toString(36).slice(-8);
     const sellerRole = await prisma.role.findUnique({ where: { key: 'SELLER' } });
     const passwordHash = await hashPassword(plainPassword);
-    // User + Wallet are one atomic creation unit — see the identical note in
-    // auth.service.js#register. The existing-customer-upgrade branch above
-    // is untouched: it never creates a User or Wallet, only updates the role.
-    user = await prisma.$transaction(async (tx) => {
-      const createdUser = await tx.user.create({
-        data: { name, mobile: mobileToUse, passwordHash, roleId: sellerRole.id },
-        include: { role: true },
-      });
-      await tx.wallet.create({ data: { userId: createdUser.id } });
-      return createdUser;
-    });
+    createUser = { name, mobile: mobileToUse, passwordHash, roleId: sellerRole.id };
   }
 
-  const existingStore = await prisma.store.findUnique({ where: { sellerId: user.id } });
-  if (existingStore) throw ApiError.conflict('این حساب قبلاً یک فروشگاه دارد');
-
-  const store = await prisma.store.create({
-    data: {
-      sellerId: user.id,
-      name,
-      slug: `${slugify(name)}-${Date.now().toString(36)}`,
-      categoryTag,
-      region,
-      description,
-      logoUrl,
-      status: 'APPROVED',
-    },
+  const store = await prisma.$transaction(async (tx) => {
+    if (createUser) {
+      user = await tx.user.create({ data: createUser });
+      await wallets.provision(tx, user.id, 'CUSTOMER');
+    }
+    const existingStore = await tx.store.findUnique({ where: { sellerId: user.id } });
+    if (existingStore) throw ApiError.conflict('این حساب قبلاً یک فروشگاه دارد');
+    if (upgradeRole) {
+      const updated = await tx.user.updateMany({
+        where: { id: user.id, roleId: user.roleId }, data: { roleId: upgradeRole },
+      });
+      if (!updated.count) throw ApiError.conflict('وضعیت حساب تغییر کرده است');
+    }
+    await wallets.provision(tx, user.id, 'SELLER');
+    return tx.store.create({
+      data: {
+        sellerId: user.id,
+        name,
+        slug: `${slugify(name)}-${Date.now().toString(36)}`,
+        categoryTag,
+        region,
+        description,
+        logoUrl,
+        status: 'APPROVED',
+      },
+    });
   });
 
   await logAdminActivity(actor.id, `فروشگاه «${name}» به‌صورت مستقیم اضافه و فعال شد`);

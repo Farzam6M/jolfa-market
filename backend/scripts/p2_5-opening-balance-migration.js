@@ -330,9 +330,14 @@ async function findOpeningBlockers(db, {
  * correctly recognized as an idempotent replay (via the eventType_eventId
  * lookup just above) rather than misreported as a conflict.
  */
+function assertPreS2() {
+  throw new Error('P2.5 attribution retired. Historical positions require S2 evidence review.');
+}
+
 async function postOpeningBalanceForWallet({
   userId, ownerType, amount, cutoverAt, snapshotTxCount,
 }) {
+  assertPreS2();
   // Serializable: the checks and the posting see one state, and a concurrent
   // financial write aborts the attempt instead of slipping in between.
   return runSerializable(async (tx) => {
@@ -400,6 +405,7 @@ async function ensurePlatformAccounts() {
 }
 
 async function runMigration() {
+  assertPreS2();
   // P2.10-A — evidence fields. `mode: 'EXECUTION'` is a fixed literal
   // (never derived from a flag) so this report can never be confused
   // with scripts/p2_5-preflight-readonly.js's read-only report, which

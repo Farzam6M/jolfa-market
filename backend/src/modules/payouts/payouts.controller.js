@@ -27,7 +27,7 @@ const reject = asyncHandler(async (req, res) => res.json(
 ));
 
 const markProcessed = asyncHandler(async (req, res) => res.json(
-  new ApiResponse(await service.markProcessed(req.params.id, req.user), 'واریز درخواست برداشت ثبت شد'),
+  new ApiResponse(await service.markProcessed(req.params.id, req.user, req.body?.bankReference), 'واریز درخواست برداشت ثبت شد'),
 ));
 
 const markFailed = asyncHandler(async (req, res) => res.json(

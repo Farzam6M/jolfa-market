@@ -1,3 +1,5 @@
+const wallets = require('../ledger/wallets');
+const { Prisma } = require('@prisma/client');
 const { prisma } = require('../../config/database');
 const ApiError = require('../../utils/ApiError');
 const { computeEffectivePrice } = require('../../utils/pricing');
@@ -31,9 +33,9 @@ async function getOrCreateCart(userId) {
 }
 
 function withTotals(cart) {
-  const subtotal = cart.items.reduce((s, it) => s + Number(it.priceSnapshot) * it.qty, 0);
+  const subtotal = cart.items.reduce((s, it) => s.plus(new Prisma.Decimal(it.priceSnapshot).times(it.qty)), new Prisma.Decimal(0));
   const shipping = cart.items.length ? SHIPPING_FEE : 0;
-  return { ...flattenCart(cart), totals: { subtotal, shipping, total: subtotal + shipping } };
+  return { ...flattenCart(cart), totals: { subtotal, shipping, total: subtotal.plus(shipping) } };
 }
 
 async function getCart(userId) {
@@ -52,7 +54,7 @@ async function addItem(userId, { productId, qty }) {
   const storeProductId = productId; // route/body param name kept for API compatibility
   const storeProduct = await prisma.storeProduct.findUnique({
     where: { id: storeProductId },
-    include: { wholesaleTiers: true, store: { select: { status: true, seller: { select: { deletedAt: true } } } } },
+    include: { wholesaleTiers: true, store: { select: { sellerId: true, status: true, seller: { select: { deletedAt: true } } } } },
   });
   if (!storeProduct || storeProduct.status !== 'APPROVED' || !storeProduct.isActive) {
     throw ApiError.notFound('محصول یافت نشد یا در دسترس نیست');
@@ -67,6 +69,7 @@ async function addItem(userId, { productId, qty }) {
   }
 
   const cart = await getOrCreateCart(userId);
+  wallets.checkBuyer(userId, storeProduct.store);
   const existing = cart.items.find((it) => it.storeProductId === storeProductId);
   const desiredQty = (existing ? existing.qty : 0) + qty;
   if (desiredQty > storeProduct.stock) throw ApiError.badRequest('موجودی کافی نیست');
@@ -90,6 +93,7 @@ async function updateItem(userId, itemId, qty) {
   const cart = await getOrCreateCart(userId);
   const item = cart.items.find((it) => it.id === itemId);
   if (!item) throw ApiError.notFound('کالا در سبد خرید یافت نشد');
+  wallets.checkBuyer(userId, item.storeProduct.store);
   if (qty > item.storeProduct.stock) throw ApiError.badRequest('موجودی کافی نیست');
 
   const priceSnapshot = computeEffectivePrice(item.storeProduct, qty);

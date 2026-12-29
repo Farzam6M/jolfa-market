@@ -1,3 +1,4 @@
+const wallets = require('../ledger/wallets');
 const { prisma } = require('../../config/database');
 const ApiError = require('../../utils/ApiError');
 const { logAdminActivity } = require('../admin/admin.service');
@@ -59,6 +60,7 @@ async function review(applicationId, { status, note }, actor) {
     if (status === 'APPROVED') {
       const sellerRole = await tx.role.findUnique({ where: { key: 'SELLER' } });
       await tx.user.update({ where: { id: application.userId }, data: { roleId: sellerRole.id } });
+      await wallets.provision(tx, application.userId, 'SELLER');
       await tx.store.create({
         data: {
           sellerId: application.userId,

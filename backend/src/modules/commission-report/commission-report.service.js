@@ -1,3 +1,4 @@
+const { Prisma } = require('@prisma/client');
 const { prisma } = require('../../config/database');
 
 /**
@@ -35,7 +36,7 @@ async function report(query = {}) {
   const { page = 1, pageSize = 20 } = query;
   const where = buildWhere(query);
 
-  const [aggregate, items, total] = await Promise.all([
+  const [aggregate, items, total, reversed] = await prisma.$transaction([
     prisma.orderItemSettlement.aggregate({
       where,
       _sum: { grossAmount: true, commissionAmount: true, sellerEarning: true },
@@ -53,13 +54,21 @@ async function report(query = {}) {
       take: pageSize,
     }),
     prisma.orderItemSettlement.count({ where }),
-  ]);
+    prisma.orderItemSettlementReversal.aggregate({
+      where: { settlement: where, refund: { status: 'PROCESSED', ledgerStatus: 'POSTED' } },
+      _sum: { refundedCommissionAmount: true, refundedGrossAmount: true, refundedSellerEarning: true },
+    }),
+  ], { isolationLevel: 'RepeatableRead' });
 
   return {
     summary: {
       totalGrossAmount: aggregate._sum.grossAmount ?? 0,
       totalCommissionAmount: aggregate._sum.commissionAmount ?? 0,
       totalSellerEarning: aggregate._sum.sellerEarning ?? 0,
+      // Reversals of this settlement cohort, regardless of refund date.
+      postedReversals: reversed._sum,
+      netCommissionAmount: new Prisma.Decimal(aggregate._sum.commissionAmount ?? 0)
+        .minus(reversed._sum.refundedCommissionAmount ?? 0),
       count: aggregate._count,
     },
     items,

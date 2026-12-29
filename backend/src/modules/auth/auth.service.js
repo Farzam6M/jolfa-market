@@ -1,3 +1,4 @@
+const wallets = require('../ledger/wallets');
 const { prisma } = require('../../config/database');
 const env = require('../../config/env');
 const ApiError = require('../../utils/ApiError');
@@ -189,7 +190,7 @@ async function register({ name, mobile, password, otpCode }, meta = {}) {
       include: { role: true },
     });
     await tx.cart.create({ data: { userId: createdUser.id } });
-    await tx.wallet.create({ data: { userId: createdUser.id } });
+    await wallets.provision(tx, createdUser.id, 'CUSTOMER');
     return createdUser;
   });
 

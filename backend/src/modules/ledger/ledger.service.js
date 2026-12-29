@@ -201,18 +201,27 @@ async function postJournal(tx, {
     if (leg.amount === undefined || leg.amount === null) {
       throw ApiError.badRequest('every leg requires amount');
     }
-    if (new Prisma.Decimal(leg.amount).lessThanOrEqualTo(0)) {
+    if (leg.currency !== undefined && leg.currency !== currency) throw ApiError.conflict('Leg currency mismatch');
+    const value = new Prisma.Decimal(leg.amount);
+    if (!value.isFinite() || !value.isInteger() || value.gt('999999999999') || value.lte(0)) {
       throw ApiError.badRequest('every leg amount must be positive; sign comes from direction');
     }
   }
 
   // 1. Idempotent-replay pre-check.
-  const existingJournal = await tx.journal.findUnique({
-    where: { eventType_eventId: { eventType, eventId } },
-  });
-  if (existingJournal) {
-    const entries = await tx.ledgerEntry.findMany({ where: { journalId: existingJournal.id } });
-    return { journal: existingJournal, entries, idempotentReplay: true };
+  if (currency !== LEDGER_CURRENCY) throw ApiError.badRequest('Unsupported journal currency');
+  const ids = [...new Set(legs.map((l) => l.accountId))];
+  const accounts = await tx.account.findMany({ where: { id: { in: ids } } });
+  if (ids.length !== accounts.length || ids.length < 2 || accounts.some((a) => a.currency !== currency)) {
+    throw ApiError.conflict('Invalid journal accounts or currency');
+  }
+  const canonical = (rows) => JSON.stringify(rows.map((l) => JSON.stringify([
+    l.accountId, l.direction, new Prisma.Decimal(l.amount).toFixed(),
+  ])).sort());
+  function replay(journal, entries) {
+    if (journal.currency !== currency || entries.some((e) => e.currency !== currency)
+        || canonical(entries) !== canonical(legs)) throw ApiError.conflict('Journal replay mismatch');
+    return { journal, entries, idempotentReplay: true };
   }
 
   // Balance check — Prisma.Decimal only, no Number/parseFloat.
@@ -224,8 +233,17 @@ async function postJournal(tx, {
     );
   }
 
+  const existingJournal = await tx.journal.findUnique({
+    where: { eventType_eventId: { eventType, eventId } },
+  });
+  if (existingJournal) {
+    const entries = await tx.ledgerEntry.findMany({ where: { journalId: existingJournal.id } });
+    return replay(existingJournal, entries);
+  }
+
   // Same abort-safe insert as getOrCreateAccount: if a concurrent caller owns
   // (eventType, eventId), nothing is inserted and nothing raises.
+  if (eventType === 'OPENING_BALANCE') throw ApiError.conflict('Historical opening requires review');
   const inserted = await tx.journal.createMany({
     data: [{
       eventType,
@@ -242,9 +260,21 @@ async function postJournal(tx, {
   if (!journal) throw ApiError.internal(`postJournal could not read journal ${eventType}/${eventId} after insert`);
   if (inserted.count === 0) {
     const entries = await tx.ledgerEntry.findMany({ where: { journalId: journal.id } });
-    return { journal, entries, idempotentReplay: true };
+    return replay(journal, entries);
   }
 
+  const protectedPrincipal = new Map();
+  for (const a of accounts) {
+    if (a.status !== 'ACTIVE') throw ApiError.conflict('Inactive ledger account');
+    if (['CUSTOMER_WALLET', 'SELLER_WALLET'].includes(a.ownerType)) {
+      const { readWallet } = require('./wallets');
+      const bound = await readWallet(tx, a.ownerId, a.ownerType.split('_')[0]);
+      protectedPrincipal.set(a.id, bound.locked);
+      if (bound.account.id !== a.id || bound.frozen) {
+        throw ApiError.conflict('Wallet under financial review');
+      }
+    }
+  }
   const entries = [];
   // Sequential, not Promise.all: keeps insert order deterministic and
   // avoids opening more concurrent statements than necessary on the
@@ -267,14 +297,17 @@ async function postJournal(tx, {
     // leg, atomically, in the same transaction — see the function-level
     // comment above. CREDIT increments, DEBIT decrements.
     // eslint-disable-next-line no-await-in-loop
-    await tx.account.update({
-      where: { id: leg.accountId },
+    const owner = accounts.find((a) => a.id === leg.accountId).ownerType;
+    const guarded = leg.direction === 'DEBIT' && ['SELLER_WALLET', 'CUSTOMER_WALLET', 'PAYOUT_CLEARING', 'REFUND_CLEARING'].includes(owner);
+    const changed = await tx.account.updateMany({
+      where: { id: leg.accountId, status: 'ACTIVE', ...(guarded ? { balance: { gte: new Prisma.Decimal(leg.amount).plus(protectedPrincipal.get(leg.accountId) || 0) } } : {}) },
       data: {
         balance: leg.direction === 'CREDIT'
           ? { increment: leg.amount }
           : { decrement: leg.amount },
       },
     });
+    if (changed.count !== 1) throw ApiError.conflict('Insufficient funds or inactive account');
   }
   return { journal, entries, idempotentReplay: false };
 }
@@ -699,7 +732,7 @@ async function postPayoutProcessed(tx, {
  */
 async function postRefund(tx, {
   eventId, actorId = null, currency = LEDGER_CURRENCY, customerId, customerAmount, sellerRefunds, commissionAmount,
-  viaGateway = false,
+  viaGateway = false, held = false,
 }) {
   if (!viaGateway && !customerId) throw ApiError.internal('postRefund requires customerId');
   if (!Array.isArray(sellerRefunds) || sellerRefunds.length === 0) {
@@ -735,7 +768,9 @@ async function postRefund(tx, {
 
     if (new Prisma.Decimal(collectedAmount).greaterThan(0)) {
       // eslint-disable-next-line no-await-in-loop
-      const sellerAccount = await getOrCreateAccount(tx, mapping.debitSellerOwnerType, sellerId, currency);
+      const sellerAccount = held
+        ? await getOrCreateAccount(tx, 'REFUND_CLEARING', eventId, currency)
+        : await getOrCreateAccount(tx, mapping.debitSellerOwnerType, sellerId, currency);
       legs.push({ accountId: sellerAccount.id, direction: 'DEBIT', amount: collectedAmount });
     }
 

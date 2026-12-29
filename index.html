@@ -1369,7 +1369,7 @@
       <div class="summary-row"><span>هزینه ارسال</span><span id="cartShippingAmount">0 تومان</span></div>
       <div class="promo-input"><input type="text" placeholder="کد تخفیف"><button onclick="toast('کد تخفیف اعمال شد')">اعمال</button></div>
       <div class="summary-row total"><span>مبلغ قابل پرداخت</span><span id="cartTotalAmount">0 تومان</span></div>
-      <button class="btn-cart" style="margin-top:14px;" onclick="placeOrderOnline()">ادامه و پرداخت آنلاین</button>
+      <button class="btn-cart" disabled>پرداخت آنلاین فعلاً غیرفعال است</button>
       <button class="btn-cart" style="margin-top:10px;background:var(--white);color:var(--primary);border:1.5px solid var(--primary-light);" onclick="payCartWithWallet()"><svg viewBox="0 0 24 24"><use href="#i-wallet"/></svg> پرداخت با کیف پول (موجودی: <span id="cartWalletBalHint">۰</span> تومان)</button>
     </div>
   </div>
@@ -1418,43 +1418,19 @@
       <div class="wbc-top">
         <div class="wbc-ic"><svg viewBox="0 0 24 24"><use href="#i-wallet"/></svg></div>
       </div>
-      <div class="wbc-label">موجودی فعلی شما</div>
-      <div class="wbc-amount" id="walletBalanceText">۰ تومان</div>
+      <div class="wbc-label">موجودی قابل پرداخت مشتری</div>
+      <div class="wbc-amount" id="walletBalanceText">…</div>
       <div class="wbc-actions">
-        <button class="btn-primary" onclick="document.getElementById('chargeAmountInput').focus()"><svg viewBox="0 0 24 24" width="14" height="14"><use href="#i-plus"/></svg> شارژ کیف پول</button>
-        <button class="btn-ghost" onclick="document.getElementById('withdrawAmountInput').focus()"><svg viewBox="0 0 24 24" width="14" height="14"><use href="#i-send"/></svg> برداشت از کیف پول</button>
         <button class="btn-ghost" onclick="nav('cart')"><svg viewBox="0 0 24 24" width="14" height="14"><use href="#i-cart"/></svg> پرداخت سبد خرید با کیف پول</button>
       </div>
     </div>
 
-    <div class="dash-card">
-      <h3>شارژ کیف پول</h3>
-      <div class="charge-chip-grid">
-        <div class="charge-chip" onclick="selectChargeAmount(this,50000)">۵۰,۰۰۰</div>
-        <div class="charge-chip" onclick="selectChargeAmount(this,100000)">۱۰۰,۰۰۰</div>
-        <div class="charge-chip" onclick="selectChargeAmount(this,300000)">۳۰۰,۰۰۰</div>
-        <div class="charge-chip" onclick="selectChargeAmount(this,500000)">۵۰۰,۰۰۰</div>
-      </div>
-      <div class="form-row-2" style="margin-top:14px;">
-        <div class="form-group"><label class="form-label">یا مبلغ دلخواه (تومان)</label><input class="form-input" id="chargeAmountInput" type="text" inputmode="numeric" placeholder="مثال: 250,000"></div>
-        <div class="form-group"><label class="form-label">روش پرداخت</label><select class="form-select" id="chargeMethod"><option value="">انتخاب کنید</option><option>درگاه بانکی (شبیه‌سازی)</option><option>کارت به کارت</option></select></div>
-      </div>
-      <button class="btn-cart" onclick="chargeWallet()"><svg viewBox="0 0 24 24"><use href="#i-wallet"/></svg> شارژ کیف پول</button>
-    </div>
-
-    <div class="dash-card" style="margin-top:18px;">
-      <h3>برداشت از کیف پول</h3>
-      <p style="font-size:12.5px;color:var(--gray-500);margin-top:4px;">مبلغ درخواستی از موجودی کیف پول شما کسر و طی ۲۴ ساعت کاری به شماره شبای وارد شده واریز می‌شود.</p>
-      <div class="form-row-2" style="margin-top:14px;">
-        <div class="form-group"><label class="form-label">مبلغ برداشت (تومان)</label><input class="form-input" id="withdrawAmountInput" type="text" inputmode="numeric" placeholder="مثال: 200,000"></div>
-        <div class="form-group"><label class="form-label">شماره شبا مقصد</label><input class="form-input" id="withdrawSheba" type="text" maxlength="26" placeholder="IR062960000000100324200001"></div>
-      </div>
-      <button class="btn-cart" onclick="withdrawFromWallet()"><svg viewBox="0 0 24 24"><use href="#i-send"/></svg> ثبت درخواست برداشت</button>
-    </div>
+    <p>شارژ آنلاین و انتقال وجه غیرفعال است.</p>
 
     <div class="dash-card" style="margin-top:18px;">
       <h3>تراکنش‌های اخیر</h3>
       <div id="walletTxList"></div>
+      <button class="btn-ghost" hidden id="walletMore">تراکنش‌های بیشتر</button>
       <div class="pending-note" id="walletTxEmpty" style="display:none;"><svg viewBox="0 0 24 24"><use href="#i-info"/></svg> هنوز تراکنشی در کیف پول شما ثبت نشده است</div>
     </div>
 
@@ -1835,8 +1811,8 @@
         <div class="dash-card" style="margin-top:16px;">
           <h3><svg viewBox="0 0 24 24" width="16" height="16" style="vertical-align:-3px;"><use href="#i-wallet"/></svg> برداشت از کیف پول</h3>
           <div class="wallet-balance-card" style="margin-top:12px;margin-bottom:0;padding:22px 24px;">
-            <div class="wbc-label" style="margin-top:0;">موجودی کیف پول شما</div>
-            <div class="wbc-amount" id="sellerPayoutWalletBalance">۰ تومان</div>
+            <div class="wbc-label">مبلغ قابل برداشت فروشنده</div>
+            <div class="wbc-amount" id="sellerPayoutWalletBalance">…</div>
           </div>
           <p style="font-size:12.5px;color:var(--gray-500);margin-top:14px;">مبلغ درخواستی از موجودی کیف پول شما رزرو می‌شود و پس از بررسی و تأیید به شماره شبای وارد شده واریز خواهد شد. سقف مبلغ قابل برداشت توسط سرور بررسی و در صورت نیاز رد می‌شود.</p>
           <div class="form-row-2" style="margin-top:14px;">
@@ -2265,6 +2241,7 @@
       <div class="dash-mi" onclick="adminTab(this,'aapplications')"><svg viewBox="0 0 24 24"><use href="#i-store"/></svg>درخواست‌های ثبت فروشگاه <span class="badge-mini" id="appBadge" style="display:none;">0</span></div>
       <div class="dash-mi" onclick="adminTab(this,'aaddstore')"><svg viewBox="0 0 24 24"><use href="#i-plus"/></svg>افزودن فروشگاه (بدون تایید)</div>
       <div class="dash-mi" onclick="adminTab(this,'asellers')"><svg viewBox="0 0 24 24"><use href="#i-store"/></svg>مدیریت فروشندگان</div>
+      <div class="dash-mi" onclick="adminTab(this,'arefunds')">استردادهای باز</div>
       <div class="dash-mi" onclick="adminTab(this,'apayouts')"><svg viewBox="0 0 24 24"><use href="#i-wallet"/></svg>درخواست‌های برداشت وجه</div>
       <div class="dash-mi" onclick="adminTab(this,'apliabilities')"><svg viewBox="0 0 24 24"><use href="#i-wallet"/></svg>بدهی‌های معلق فروشندگان</div>
       <div class="dash-mi" onclick="adminTab(this,'acommission')"><svg viewBox="0 0 24 24"><use href="#i-percent"/></svg>قوانین کمیسیون</div>
@@ -2508,6 +2485,10 @@
            seller's own payout UI above (#sellerPayoutsBody / renderSellerPayoutsSection
            / submitSellerPayout) — separate ids, separate JS state, neither is
            touched by this section. -->
+      <div id="admin-arefunds" style="display:none;">
+        <h2>استردادهای باز و موارد نیازمند بررسی</h2>
+        <div id="refundWorklist"></div>
+      </div>
       <div id="admin-apayouts" style="display:none;">
         <div class="dash-hd"><div><h1>درخواست‌های برداشت وجه</h1><p>بررسی و تایید/رد درخواست‌های برداشت وجه فروشندگان</p></div>
           <div class="filter-bar">
@@ -2767,7 +2748,7 @@
       </div>
       <div class="faq-item">
         <div class="faq-q" onclick="toggleFaq(this)"><span>روش‌های پرداخت چیست؟</span><svg class="faq-chevron" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg></div>
-        <div class="faq-a"><p>پرداخت به‌صورت آنلاین از طریق درگاه بانکی و همچنین از طریق کیف پول داخلی جلفا مارکت امکان‌پذیر است.</p></div>
+      <div class="faq-a"><p>فعلاً فقط پرداخت از موجودی قابل استفاده کیف پول مشتری فعال است.</p></div>
       </div>
       <div class="faq-item">
         <div class="faq-q" onclick="toggleFaq(this)"><span>در صورت بروز مشکل چطور با پشتیبانی تماس بگیرم؟</span><svg class="faq-chevron" viewBox="0 0 24 24"><use href="#i-chevron-down"/></svg></div>
@@ -5145,7 +5126,8 @@ async function renderCustDashboard() {
   const setNum = (id, n) => { const el = document.getElementById(id); if (el) el.textContent = fa(n); };
   setNum('custStatOrders', orders.length);
   setNum('custStatFav', favCount);
-  setNum('custStatWallet', wallet.balance || 0);
+  const stat = document.getElementById('custStatWallet');
+  if (stat) stat.textContent = walletText(wallet);
   setNum('custStatTickets', openTickets);
 
   const lastOrderCard = document.getElementById('custLastOrderCard');
@@ -5321,6 +5303,29 @@ function renderOrderDetail(o) {
   renderOrderDetailSummary(o);
   renderOrderDetailPayments(o.payments);
   renderOrderDetailRefunds(o.refunds);
+  const target = document.getElementById('odContent');
+  target.querySelectorAll('.financial-state').forEach(el => el.remove());
+  for (const claim of o.outstandingRefunds || []) {
+    const note = document.createElement('p');
+    note.className = 'financial-state';
+    note.textContent = (claim.reviewRequired ? 'استرداد نیازمند بررسی ' : 'استرداد در انتظار پرداخت ') + fa(claim.amount) + ' تومان';
+    target.appendChild(note);
+  }
+  if (o.status === 'PENDING' && o.userId === getCurrentUser()?.id) {
+    const retry = document.createElement('button');
+    retry.className = 'btn-cart financial-state';
+    retry.textContent = 'پرداخت این سفارش از کیف پول';
+    retry.onclick = async () => {
+      retry.disabled = true;
+      try {
+        await authApiFetch('/payments', { method: 'POST', body: { orderId: o.id, method: 'WALLET' } });
+        invalidateMyOrdersCache();
+        updateNavWalletChip();
+        await goToOrderDetail(o.id);
+      } catch (err) { toast(err.message); retry.disabled = false; }
+    };
+    target.appendChild(retry);
+  }
 }
 
 /* اقلام سفارش بر اساس item.store گروه‌بندی می‌شوند تا سفارش چندفروشنده‌ای
@@ -7040,7 +7045,7 @@ async function renderCart() {
 
   updateCartBadge(qtySum);
   const walletHint = document.getElementById('cartWalletBalHint');
-  if (walletHint) fetchMyWalletApi().then(w => { walletHint.textContent = fa(w ? w.balance : 0); }).catch(() => {});
+  if (walletHint) fetchMyWalletApi().then(w => { walletHint.textContent = walletText(w); });
 }
 function updateCartBadge(qtySum) {
   document.querySelectorAll('.cart-count').forEach(c => c.textContent = Number(qtySum || 0).toLocaleString('fa-IR-u-nu-latn'));
@@ -8620,7 +8625,7 @@ function loadMoreSellerSettlements() {
 
 /* ═══════════ Seller panel: Payout / Withdrawal (Reports tab) — PHASE 2F ═══════════
    Real backend contracts: GET /payments/wallet (via the existing fetchMyWalletApi()/
-   _walletCache — reused as-is, not reimplemented), POST /payouts, GET /payouts.
+   seller-only Ledger statement), POST /payouts, GET /payouts.
    قانون مالی: هیچ مبلغی (موجودی، مبلغ قابل‌برداشت، مانده) در فرانت محاسبه نمی‌شود —
    فقط همان مقادیری که سرور برگردانده Format (fa/fmtPriceFa) و نمایش داده می‌شوند؛
    بررسی کفایت موجودی/بدهی معلق کاملاً روی سرور انجام و پیام خطای واقعی آن به کاربر
@@ -8655,8 +8660,41 @@ const PAYOUT_STATUS_CLASS = {
 async function renderSellerPayoutWalletBalance() {
   const el = document.getElementById('sellerPayoutWalletBalance');
   if (!el) return;
-  const w = await fetchMyWalletApi();
-  el.textContent = fa(w ? w.balance : 0) + ' تومان';
+  el.textContent = '…';
+  const w = await fetchMyWalletApi('SELLER');
+  el.textContent = walletText(w, true);
+  let details = document.getElementById('sellerLedgerHistory');
+  if (!details) {
+    details = document.createElement('details');
+    details.id = 'sellerLedgerHistory';
+    el.closest('.wallet-balance-card').after(details);
+  }
+  details.replaceChildren();
+  if (!w) return;
+  const summary = document.createElement('summary');
+  summary.textContent = 'گردش حساب فروشنده — مانده دفتر کل ' + fa(w.ledgerBalance) + '، بدهی ' + fa(w.debt) + ' تومان';
+  details.appendChild(summary);
+  function appendPage(data) {
+    for (const item of data.transactions) {
+      const line = document.createElement('p');
+      line.textContent = [new Date(item.createdAt).toLocaleDateString('fa-IR'), item.reason,
+        (item.type === 'CREDIT' ? '+' : '−') + fa(item.amount) + ' تومان'].join(' — ');
+      details.appendChild(line);
+    }
+    if (!data.nextCursor) return;
+    const more = document.createElement('button');
+    more.textContent = 'ادامه';
+    more.onclick = async () => {
+      more.disabled = true;
+      const next = await fetchMyWalletApi('SELLER', data.nextCursor);
+      if (!more.isConnected) return;
+      if (!next) { more.disabled = false; toast('خطا در دریافت گردش حساب'); return; }
+      more.remove();
+      appendPage(next);
+    };
+    details.appendChild(more);
+  }
+  appendPage(w);
 }
 
 function setSellerPayoutSubmitBusy(busy) {
@@ -8680,7 +8718,10 @@ async function submitSellerPayout() {
   const bankNameInput = document.getElementById('sellerPayoutBankName');
   const cardInput = document.getElementById('sellerPayoutCard');
 
-  const amount = parseInt(String((amountInput && amountInput.value) || '').replace(/[^\d]/g, ''), 10);
+  const rawAmount = String(amountInput?.value || '').trim()
+    .replace(/[۰-۹]/g, c => String(c.charCodeAt(0) - 1776))
+    .replace(/^(\d{1,3}(?:[,٬]\d{3})+)$/, value => value.replace(/[,٬]/g, ''));
+  const amount = /^\d{1,12}$/.test(rawAmount) ? Number(rawAmount) : 0;
   const holder = String((holderInput && holderInput.value) || '').trim();
   const iban = String((ibanInput && ibanInput.value) || '').trim();
   const bankName = String((bankNameInput && bankNameInput.value) || '').trim();
@@ -8693,9 +8734,7 @@ async function submitSellerPayout() {
 
   if (!confirm('آیا از ثبت درخواست برداشت وجه اطمینان دارید؟')) return;
 
-  // یک idempotencyKey برای کل این تلاش منطقیِ ثبت — دوباره ساخته نمی‌شود، حتی اگر
-  // خودِ authApiFetch به‌خاطر 401 یک‌بار retry داخلی انجام دهد (همان body ارسال می‌شود).
-  const idempotencyKey = (window.crypto && typeof crypto.randomUUID === 'function') ? crypto.randomUUID() : undefined;
+  if (!window.crypto?.randomUUID || !window.crypto?.subtle) return toast('مرورگر از ثبت امن درخواست پشتیبانی نمی‌کند');
 
   _payoutSubmitBusy = true;
   setSellerPayoutSubmitBusy(true);
@@ -8703,14 +8742,19 @@ async function submitSellerPayout() {
     const body = { amount: amount, bankAccountHolder: holder, bankIban: iban };
     if (card) body.bankCardNumber = card;
     if (bankName) body.bankName = bankName;
-    if (idempotencyKey) body.idempotencyKey = idempotencyKey;
-
-    await authApiFetch('/payouts', { method: 'POST', body: body });
+    // Persist only the payload digest and operation ID, never bank details.
+    const bytes = new TextEncoder().encode(JSON.stringify(body));
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    const key = 'payout:' + getCurrentUser().id + ':' + Array.from(digest).join('.');
+    body.idempotencyKey = localStorage.getItem(key) || crypto.randomUUID();
+    localStorage.setItem(key, body.idempotencyKey);
+    const result = await authApiFetch('/payouts', { method: 'POST', body });
+    if (!result?.id || result.idempotencyKey !== body.idempotencyKey) throw new Error('وضعیت درخواست را بررسی کنید');
+    localStorage.removeItem(key);
 
     toast('درخواست برداشت وجه ثبت شد');
     [amountInput, holderInput, ibanInput, bankNameInput, cardInput].forEach(el => { if (el) el.value = ''; });
 
-    _walletCache = null;
     await renderSellerPayoutWalletBalance();
     updateNavWalletChip();
     renderSellerPayoutsSection(true);
@@ -9043,7 +9087,9 @@ async function apPayoutMarkProcessed(id) {
   if (!confirm('واریز درخواست برداشت به مبلغ ' + fmtPriceFa(p.amount) + ' تومان با موفقیت ثبت شود؟')) return;
   apPayoutSetRowBusy(id, true);
   try {
-    await authApiFetch('/admin/payouts/' + encodeURIComponent(id) + '/mark-processed', { method: 'PATCH' });
+    const bankReference = prompt('شماره پیگیری واریز تأییدشده بانک')?.trim();
+    if (!bankReference) return;
+    await authApiFetch('/admin/payouts/' + encodeURIComponent(id) + '/mark-processed', { method: 'PATCH', body: { bankReference } });
     toast('واریز درخواست برداشت ثبت شد');
     await renderAdminPayoutsSection(true);
   } catch (err) {
@@ -9567,12 +9613,69 @@ function escJsAttr(str) {
   return jsEscaped.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+let refundRequest = 0;
+async function renderRefundWorklist(page = 1) {
+  const request = ++refundRequest;
+  const owner = getCurrentUser()?.id;
+  const root = document.getElementById('refundWorklist');
+  root.textContent = '…';
+  function button(parent, label, action) {
+    const btn = document.createElement('button');
+    btn.className = 'btn-ghost';
+    btn.textContent = label;
+    btn.onclick = action;
+    parent.appendChild(btn);
+  }
+  try {
+    const data = await authApiFetch('/admin/payment-refunds/obligations?page=' + page, { method: 'GET' });
+    if (request !== refundRequest || owner !== getCurrentUser()?.id) return;
+    root.textContent = data.items.length ? '' : 'موردی یافت نشد';
+    for (const debt of data.items) {
+      const row = document.createElement('div');
+      row.className = 'dash-card';
+      const attempt = debt.attempts[0];
+      const supportedOrigin = ['PRE_DELIVERY_CANCELLATION', 'POST_DELIVERY_REFUND'].includes(attempt?.origin);
+      const review = debt.reviewRequired || !supportedOrigin || debt.origin !== attempt.origin
+        || debt.payment.method !== 'GATEWAY';
+      row.textContent = [debt.payment.order.orderNumber, fa(debt.amount) + ' تومان',
+        review ? 'نیازمند بررسی مالی' : REFUND_STATUS_LABEL_FA[attempt.status]].join(' — ');
+      root.appendChild(row);
+      if (review) continue;
+      async function decide(action, body) {
+        if (owner !== getCurrentUser()?.id || row.dataset.busy) return;
+        row.dataset.busy = '1';
+        try {
+          await authApiFetch('/admin/payment-refunds/' + encodeURIComponent(attempt.id) + '/' + action,
+            { method: action === 'retry' ? 'POST' : 'PATCH', body });
+          await renderRefundWorklist(page);
+        } catch (e) { toast(e.message); delete row.dataset.busy; }
+      }
+      if (attempt.status === 'REQUESTED') {
+        button(row, 'ثبت پرداخت قطعی', () => {
+          const externalReference = prompt('شناسه استرداد تأییدشده درگاه')?.trim();
+          if (externalReference) decide('mark-processed', { externalReference });
+        });
+        button(row, 'ثبت رد قطعی', () => {
+          const reason = prompt('فقط در صورت تأیید قطعی عدم پرداخت توسط درگاه، علت را وارد کنید')?.trim();
+          if (reason) decide('reject', { providerConfirmedRejection: true, reason });
+        });
+      } else if (attempt.status === 'FAILED') {
+        button(row, 'درخواست مجدد', () => {
+          if (confirm('درخواست مجدد استرداد ثبت شود؟')) decide('retry', { idempotencyKey: attempt.id });
+        });
+      }
+    }
+    if (page > 1) button(root, 'قبلی', () => renderRefundWorklist(page - 1));
+    if (page * data.pageSize < data.total) button(root, 'بعدی', () => renderRefundWorklist(page + 1));
+  } catch (err) { if (request === refundRequest) root.textContent = 'دریافت استردادها ناموفق بود'; }
+}
+
 /* Admin dashboard tabs */
 function adminTab(el, tab, opts) {
   closeDashSidebarMobile();
   document.querySelectorAll('#page-admin .dash-mi').forEach(x=>x.classList.remove('act'));
   el.classList.add('act');
-  ['aoverview','aproducts','aapplications','aaddstore','asellers','apayouts','apliabilities','acommission','ausers','asupport','ahero','aadmins','areports','asettings'].forEach(t => {
+  ['aoverview','aproducts','aapplications','aaddstore','asellers','apayouts','arefunds','apliabilities','acommission','ausers','asupport','ahero','aadmins','areports','asettings'].forEach(t => {
     const d = document.getElementById('admin-'+t);
     if (d) d.style.display = (t===tab) ? 'block' : 'none';
   });
@@ -9580,6 +9683,7 @@ function adminTab(el, tab, opts) {
   if (tab === 'aproducts') { renderAdminProductsManagement(); }
   if (tab === 'aapplications') renderSellerApplications();
   if (tab === 'asellers') renderAdminSellersFromApi();
+  if (tab === 'arefunds') renderRefundWorklist();
   if (tab === 'apayouts') renderAdminPayoutsSection(true);
   if (tab === 'apliabilities') renderAdminLiabilitiesSection(true);
   if (tab === 'acommission') renderAdminCommissionRulesTab();
@@ -12105,24 +12209,24 @@ function closeMobileDashDetail(btn) {
 const WALLET_KEY = 'jm_wallet';
 let selectedChargeAmount = 0;
 
-function fa(n) { return Number(n||0).toLocaleString('fa-IR-u-nu-latn'); }
-
-/* ── PHASE 1: کیف پول واقعاً از GET /payments/wallet خوانده می‌شود (نه دیگر
-   از localStorage). بک‌اند فعلاً هیچ API شارژ/برداشت کیف پول ندارد (فقط
-   خواندن موجودی + پرداخت با کیف پول) — طبق قوانین پروژه، چون این API
-   موجود نیست و خارج از فاز ۱ است، شارژ/برداشت دست‌نخورده در بک‌اند اضافه
-   نشد؛ به‌جایش این دو دکمه (که دیگر با موجودی واقعی هم‌خوانی نداشتند) فقط
-   پیام می‌دهند که این قابلیت هنوز به بک‌اند وصل نشده است. */
-let _walletCache = null;
-async function fetchMyWalletApi(force) {
-  if (!getCurrentUser()) { _walletCache = null; return { balance: 0, transactions: [] }; }
-  if (_walletCache && !force) return _walletCache;
+function fa(n) {
+  const value = String(n ?? 0);
+  return (/^-?\d+$/.test(value) ? BigInt(value) : Number(value)).toLocaleString('fa-IR-u-nu-latn');
+}
+function walletText(w, unit = false) {
+  if (!w) return 'موجودی در دسترس نیست';
+  if (w.frozen) return 'در انتظار بررسی مالی';
+  const note = w.underReview && unit ? ' (سوابق قبلی در دست بررسی است)' : '';
+  return fa(w.balance) + (unit ? ' تومان' : '') + note;
+}
+async function fetchMyWalletApi(side = 'CUSTOMER', cursor) {
+  const owner = getCurrentUser()?.id;
+  if (!owner) return null;
   try {
-    _walletCache = await authApiFetch('/payments/wallet', { method: 'GET' });
-  } catch (err) {
-    _walletCache = { balance: 0, transactions: [] };
-  }
-  return _walletCache;
+    const url = '/payments/wallet' + (side === 'SELLER' ? '/seller' : '');
+    const w = await authApiFetch(url + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''), { method: 'GET' });
+    return getCurrentUser()?.id === owner && w?.side === side && w.currency === 'TMN' ? w : null;
+  } catch { return null; }
 }
 function selectChargeAmount(el, amt) {
   document.querySelectorAll('.charge-chip').forEach(c => c.classList.remove('act'));
@@ -12165,10 +12269,10 @@ async function payCartWithWallet() {
       pushNotification('i-truck', 'سفارش جدید توسط ' + (orderUser ? orderUser.name : 'مشتری') + ' با کیف پول پرداخت شد', orderUser ? notifTargetUser(orderUser.id) : notifTargetRoles('admin', 'super_admin'));
       toast('🎉 سفارش شما با کیف پول پرداخت شد!');
     } catch (payErr) {
-      toast((payErr && payErr.message) || 'پرداخت با کیف پول ناموفق بود — سفارش شما در انتظار پرداخت باقی ماند');
+      toast(payErr.message || 'وضعیت پرداخت را در سفارش بررسی کنید');
+      goToOrderDetail(order.id);
     }
     _cartCache = null;
-    _walletCache = null;
     renderCart();
     updateNavWalletChip();
     if (typeof invalidateMyOrdersCache === 'function') invalidateMyOrdersCache();
@@ -12178,14 +12282,25 @@ async function payCartWithWallet() {
     _checkoutInFlight = false;
   }
 }
-async function renderWallet() {
-  const w = await fetchMyWalletApi();
-  document.querySelectorAll('#walletBalanceText').forEach(el => el.textContent = fa(w.balance) + ' تومان');
+let walletRequest = 0;
+async function renderWallet(cursor) {
+  const request = ++walletRequest;
+  const more = document.getElementById('walletMore');
+  if (more) more.disabled = true;
+  const w = await fetchMyWalletApi('CUSTOMER', cursor);
+  if (request !== walletRequest) return;
+  document.querySelectorAll('#walletBalanceText').forEach(el => el.textContent = walletText(w, true));
   const hint = document.getElementById('cartWalletBalHint');
-  if (hint) hint.textContent = fa(w.balance);
+  if (hint) hint.textContent = walletText(w);
+  if (more) {
+    more.hidden = !w?.nextCursor;
+    more.disabled = false;
+    more.onclick = () => renderWallet(w.nextCursor);
+  }
   const list = document.getElementById('walletTxList');
   const empty = document.getElementById('walletTxEmpty');
   if (!list) return;
+  if (!w) { list.textContent = 'تراکنش‌ها در دسترس نیست'; if (empty) empty.style.display = 'none'; return; }
   const tx = w.transactions || [];
   if (!tx.length) {
     list.innerHTML = '';
@@ -12193,7 +12308,7 @@ async function renderWallet() {
     return;
   }
   if (empty) empty.style.display = 'none';
-  list.innerHTML = tx.map(t => {
+  list.innerHTML = (cursor ? list.innerHTML : '') + tx.map(t => {
     const isCredit = t.type === 'CREDIT';
     const icon = isCredit ? 'i-plus' : 'i-cart';
     return `<div class="wallet-tx-item">
@@ -12207,7 +12322,7 @@ async function updateNavWalletChip() {
   const chip = document.getElementById('navWalletChip');
   if (!chip) return;
   const w = await fetchMyWalletApi();
-  chip.textContent = formatShort(w.balance);
+  chip.textContent = walletText(w);
 }
 function formatShort(n) {
   n = Number(n) || 0;

@@ -1,81 +1,69 @@
 const { Prisma } = require('@prisma/client');
-const { LEDGER_CURRENCY } = require('./ledger.constants');
+const { readWallet } = require('./wallets');
 
-/**
- * Whether a refund of these settlements is PROVABLY not part of the opening
- * balance of `accountId`. Call only when the account has an opening balance.
- *
- * The opening-balance script skips an account that already has Ledger activity,
- * so a SETTLEMENT credit on an opened account was committed after the balances
- * were captured, and a refund of that settlement is later still. Timestamps
- * cannot show this near the cutover, so they are not used. Without such a
- * settlement the order of the two events is unknown: false.
- */
-async function isRefundAfterOpening(tx, accountId, settlementIds) {
-  if (!settlementIds.length) return false;
-  const settled = await tx.ledgerEntry.findFirst({
-    where: { accountId, direction: 'CREDIT', journal: { eventType: 'SETTLEMENT', eventId: { in: settlementIds } } },
-  });
-  return !!settled;
-}
+// An attempt can fail while its obligation remains open. Review cases may
+// have no attempt, origin or reversal. Use the order to restrict availability
+// when attribution is uncertain, never to assign money to a seller.
+async function sellerFunds(tx, sellerId, fundingObligationId) {
+  const { available, frozen } = await readWallet(tx, sellerId, 'SELLER');
+  const blocked = { blocked: true, available: new Prisma.Decimal(0) };
+  if (frozen) return blocked;
 
-/**
- * Seller-owned funds according to the SELLER_WALLET Ledger account. Read-only.
- *
- * Wallet.balance is shared by the customer and seller side of a user, so it
- * cannot prove that money is seller money. Payouts and refund clawbacks are
- * capped by this figure as well. No SELLER_WALLET account means 0.
- *
- * A REQUESTED gateway refund of delivered items has already taken the clawback
- * from Wallet.balance but posts its Journal only on confirmation, so that
- * amount is subtracted here.
- *
- * With an opening balance, a pending refund may or may not be reflected in it
- * already (see isRefundAfterOpening). An unprovable one is resolved against the
- * caller: by default it is subtracted (less may be taken as seller money); with
- * `forCustomerSpend` it is not (more stays protected from customer orders).
- *
- * Call inside the transaction that acts on the result, at Serializable
- * isolation when it authorizes a debit.
- */
-async function getSellerAvailableFunds(tx, sellerId, { forCustomerSpend = false } = {}) {
-  const account = await tx.account.findUnique({
-    where: { ownerType_ownerId_currency: { ownerType: 'SELLER_WALLET', ownerId: sellerId, currency: LEDGER_CURRENCY } },
-  });
-  if (!account) return new Prisma.Decimal(0);
-
-  const opening = await tx.journal.findUnique({
-    where: { eventType_eventId: { eventType: 'OPENING_BALANCE', eventId: `OPENING_BALANCE:${account.id}` } },
-  });
-  const refunds = await tx.paymentRefund.findMany({
+  const sellerOrder = {
+    OR: [
+      { items: { some: { store: { sellerId } } } },
+      { settlements: { some: { store: { sellerId } } } },
+      { payoutLiabilities: { some: { sellerId } } },
+    ],
+  };
+  const sellerAttempt = {
+    OR: [
+      { reversals: { some: { settlement: { store: { sellerId } } } } },
+      { liabilities: { some: { sellerId } } },
+    ],
+  };
+  const obligation = await tx.refundObligation.findFirst({
     where: {
-      status: 'REQUESTED',
-      origin: 'POST_DELIVERY_REFUND',
-      reversals: { some: { settlement: { store: { sellerId } } } },
+      AND: [
+        { OR: [{ completedAt: null }, { reviewRequired: true }] },
+        // Only the refund being funded may consume its own reserved capacity.
+        // Never exempt a review case, even during a retry.
+        ...(fundingObligationId ? [{ OR: [
+          { id: { not: fundingObligationId } }, { reviewRequired: true },
+        ] }] : []),
+        { OR: [
+          { attempts: { some: sellerAttempt } },
+          {
+            payment: { order: sellerOrder },
+            OR: [
+              { reviewRequired: true }, { origin: null },
+              { attempts: { none: { reversals: { some: {} } } } },
+              { attempts: { some: { origin: null } } },
+            ],
+          },
+        ] },
+      ],
     },
-    select: {
-      reversals: {
-        where: { settlement: { store: { sellerId } } },
-        select: { settlementId: true, refundedSellerEarning: true },
-      },
-      liabilities: { where: { sellerId }, select: { originalAmount: true, amount: true } },
-    },
+    select: { id: true },
   });
+  if (obligation) return blocked;
 
-  let available = new Prisma.Decimal(account.balance);
-  // eslint-disable-next-line no-restricted-syntax
-  for (const refund of refunds) {
-    if (opening && forCustomerSpend) {
-      const ids = refund.reversals.map((r) => r.settlementId);
-      // eslint-disable-next-line no-await-in-loop, no-continue
-      if (!(await isRefundAfterOpening(tx, account.id, ids))) continue;
-    }
-    const requested = refund.reversals.reduce((sum, r) => sum.plus(r.refundedSellerEarning), new Prisma.Decimal(0));
-    // The uncollected part never left the wallet.
-    const uncollected = refund.liabilities.reduce((sum, l) => sum.plus(l.originalAmount ?? l.amount), new Prisma.Decimal(0));
-    available = available.minus(requested.minus(uncollected));
-  }
-  return available;
+  // Also cover historical attempts without a linked obligation.
+  const unlinked = await tx.paymentRefund.findFirst({
+    where: {
+      obligationId: null,
+      AND: [
+        { OR: [{ status: { not: 'PROCESSED' } }, { ledgerStatus: null }, { ledgerStatus: { not: 'POSTED' } }] },
+        { OR: [sellerAttempt, { order: sellerOrder }] },
+      ],
+    },
+    select: { id: true },
+  });
+  return unlinked ? blocked : { blocked: false, available };
 }
 
-module.exports = { getSellerAvailableFunds, isRefundAfterOpening };
+async function getSellerAvailableFunds(tx, sellerId, fundingObligationId) {
+  return (await sellerFunds(tx, sellerId, fundingObligationId)).available;
+}
+
+module.exports = { getSellerAvailableFunds, sellerFunds };

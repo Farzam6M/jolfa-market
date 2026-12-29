@@ -1,3 +1,5 @@
+const { Prisma } = require('@prisma/client');
+
 /**
  * Effective per-unit price for a given quantity. If the product has one or
  * more WholesaleTier rows (`{ minQty, price }`), the tier with the highest
@@ -10,8 +12,7 @@ function computeEffectivePrice(product, qty) {
   const eligible = tiers
     .filter((t) => qty >= t.minQty)
     .sort((a, b) => b.minQty - a.minQty);
-  if (eligible.length) return Number(eligible[0].price);
-  return Number(product.price);
+  return new Prisma.Decimal(eligible.length ? eligible[0].price : product.price);
 }
 
 module.exports = { computeEffectivePrice };

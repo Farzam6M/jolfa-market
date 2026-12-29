@@ -13,6 +13,11 @@ async function findReservationProblem(db, payout) {
     include: { entries: { include: { account: true } } },
   });
   if (!reserve) return 'NO_RESERVE_JOURNAL';
+  // Returning a historical reserve must not turn it into new, spendable earnings.
+  if (!reserve.postingTransaction) {
+    const review = await db.legacyWalletReview.findUnique({ where: { userId: payout.sellerId } });
+    if (!review?.releasedAt) return 'LEGACY_RESERVATION_REQUIRES_REVIEW';
+  }
   if (reserve.currency !== LEDGER_CURRENCY || reserve.entries.length !== 2) return 'RESERVE_JOURNAL_MISMATCH';
 
   const amount = new Prisma.Decimal(payout.amount);

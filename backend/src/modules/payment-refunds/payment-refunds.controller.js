@@ -8,7 +8,7 @@ const ordersService = require('../orders/orders.service');
 // route surface for it, same rationale as commission-rules/
 // commission-report living outside admin.routes.js (see routes/index.js).
 const markProcessed = asyncHandler(async (req, res) => res.json(
-  new ApiResponse(await paymentsService.markGatewayRefundProcessed(req.params.id, req.user), 'استرداد درگاه پرداخت تأیید شد'),
+  new ApiResponse(await paymentsService.markGatewayRefundProcessed(req.params.id, req.user, req.body?.externalReference), 'استرداد درگاه پرداخت تأیید شد'),
 ));
 
 const reject = asyncHandler(async (req, res) => res.json(
@@ -21,6 +21,11 @@ const retry = asyncHandler(async (req, res) => res.json(
 
 const list = asyncHandler(async (req, res) => res.json(new ApiResponse(await paymentsService.listRefunds(req.query))));
 
+const obligations = asyncHandler(async (req, res) => res.json(
+  new ApiResponse(await paymentsService.listOpenObligations(req.query)),
+));
+
 module.exports = {
+  obligations,
   markProcessed, reject, retry, list,
 };

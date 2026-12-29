@@ -12,6 +12,7 @@ const {
 // gating the whole router on one permission up front.
 router.use(authenticate, requirePermission(PERMISSIONS.ORDERS_REFUND));
 
+router.get('/obligations', validate({ query: listQuerySchema }), controller.obligations);
 router.get('/', validate({ query: listQuerySchema }), controller.list);
 router.patch('/:id/mark-processed', validate({ params: idParamSchema }), controller.markProcessed);
 router.patch('/:id/reject', validate({ params: idParamSchema, body: rejectBodySchema }), controller.reject);

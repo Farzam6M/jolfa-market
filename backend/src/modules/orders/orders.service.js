@@ -1,3 +1,5 @@
+const wallets = require('../ledger/wallets');
+const { refundHold } = require('../ledger/refund-hold');
 const { Prisma } = require('@prisma/client');
 const { prisma } = require('../../config/database');
 const ApiError = require('../../utils/ApiError');
@@ -5,7 +7,7 @@ const { generateOrderNumber } = require('../../utils/orderNumber');
 const { computeEffectivePrice } = require('../../utils/pricing');
 const { getOrCreateCart, SHIPPING_FEE } = require('../cart/cart.service');
 const { logAdminActivity } = require('../admin/admin.service');
-const { pushNotification } = require('../notifications/notifications.service');
+const { notifyFinancialResult: pushNotification } = require('../notifications/notifications.service');
 const { PERMISSIONS } = require('../roles/permissions.constants');
 const { resolveCommissionRate, loadActiveCommissionRules } = require('../commission-rules/commission-rules.service');
 const { refundWallet, refundGateway, retryCancellationRefund } = require('../payments/payments.service');
@@ -68,7 +70,15 @@ async function findRefundReplay(client, storedKey, requestedQty) {
     where: { idempotencyKey: storedKey },
     include: { reversals: { include: { settlement: { select: { orderItemId: true } } } } },
   });
-  if (!existing) return null;
+  if (!existing) {
+    const claim = await client.refundObligation.findUnique({ where: { sourceKey: storedKey } });
+    if (!claim?.reviewRequired) return null;
+    const saved = Object.entries(claim.evidence || {});
+    if (saved.length !== requestedQty.size || saved.some(([id, qty]) => requestedQty.get(id) !== qty)) {
+      throw ApiError.conflict('Refund claim mismatch');
+    }
+    return { refund: claim, reviewRequired: true, itemsRefunded: 0, replayed: true };
+  }
 
   const { reversals, ...refund } = existing;
   const recordedQty = new Map();
@@ -177,16 +187,18 @@ async function checkout(userId, { addressId }) {
     // emptied it) while we were waiting for the lock: that's the duplicate
     // checkout attempt this claim exists to stop, so surface it as a clean
     // conflict rather than silently creating a second Order.
-    const stillPending = await tx.cartItem.count({ where: { cartId: cart.id } });
-    if (stillPending === 0) {
+    const currentItems = await tx.cartItem.findMany({
+      where: { cartId: cart.id }, include: { storeProduct: { include: { product: true } } },
+    });
+    if (!currentItems.length) {
       throw ApiError.conflict('این سبد خرید توسط یک درخواست هم‌زمان دیگر هم‌اکنون تسویه شد');
     }
 
     const pricedItems = [];
-    for (const item of cart.items) {
+    for (const item of currentItems) {
       const storeProduct = await tx.storeProduct.findUnique({
         where: { id: item.storeProductId },
-        include: { wholesaleTiers: true, product: true, store: { select: { status: true, seller: { select: { deletedAt: true } } } } },
+        include: { wholesaleTiers: true, product: true, store: { select: { sellerId: true, status: true, seller: { select: { deletedAt: true } } } } },
       });
       if (!storeProduct || storeProduct.status !== 'APPROVED' || !storeProduct.isActive) {
         throw ApiError.badRequest(`محصول «${item.storeProduct.product.name}» دیگر در دسترس نیست`);
@@ -199,17 +211,19 @@ async function checkout(userId, { addressId }) {
       if (!storeProduct.store || storeProduct.store.status === 'SUSPENDED' || !storeProduct.store.seller || storeProduct.store.seller.deletedAt) {
         throw ApiError.badRequest(`محصول «${item.storeProduct.product.name}» دیگر در دسترس نیست`);
       }
+      wallets.checkBuyer(userId, storeProduct.store);
       if (storeProduct.stock < item.qty) throw ApiError.badRequest(`موجودی «${storeProduct.product.name}» کافی نیست`);
       pricedItems.push({
         storeProductId: item.storeProductId,
-        storeId: item.storeProduct.storeId,
+        storeId: storeProduct.storeId,
         nameSnapshot: item.storeProduct.product.name,
         qty: item.qty,
         priceSnapshot: computeEffectivePrice(storeProduct, item.qty),
       });
     }
 
-    const subtotal = pricedItems.reduce((s, it) => s + Number(it.priceSnapshot) * it.qty, 0);
+    const subtotal = pricedItems.reduce((s, it) => s.plus(it.priceSnapshot.times(it.qty)), new Prisma.Decimal(0));
+    if (subtotal.plus(SHIPPING_FEE).gt('999999999999')) throw ApiError.badRequest('مبلغ سفارش بیش از حد مجاز است');
     const shippingFee = SHIPPING_FEE;
 
     const order = await tx.order.create({
@@ -219,7 +233,7 @@ async function checkout(userId, { addressId }) {
         addressId,
         subtotal,
         shippingFee,
-        total: subtotal + shippingFee,
+        total: subtotal.plus(shippingFee),
         items: {
           create: pricedItems.map((it) => ({
             storeProductId: it.storeProductId,
@@ -233,7 +247,7 @@ async function checkout(userId, { addressId }) {
       include: { items: true },
     });
 
-    for (const item of cart.items) {
+    for (const item of currentItems) {
       // Conditional update (stock only decremented if still sufficient) instead of a
       // plain decrement — closes a race window where two concurrent checkouts could
       // both pass the earlier stock check and oversell the same product.
@@ -243,7 +257,10 @@ async function checkout(userId, { addressId }) {
       });
       if (count === 0) throw ApiError.badRequest(`موجودی «${item.storeProduct.product.name}» کافی نیست`);
     }
-    await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
+    const removed = await tx.cartItem.deleteMany({
+      where: { cartId: cart.id, OR: currentItems.map(({ id, qty }) => ({ id, qty })) },
+    });
+    if (removed.count !== currentItems.length) throw ApiError.conflict('سبد خرید تغییر کرده است');
 
     return order;
   }).then(async (order) => {
@@ -303,8 +320,12 @@ async function getById(orderId, requester) {
     orderBy: { createdAt: 'desc' },
   });
 
+  const outstandingRefunds = await prisma.refundObligation.findMany({
+    where: { payment: { orderId }, completedAt: null },
+    select: { id: true, amount: true, createdAt: true, reviewRequired: true },
+  });
   return {
-    ...order, items: order.items.map(flattenOrderItem), refunds,
+    ...order, items: order.items.map(flattenOrderItem), refunds, outstandingRefunds,
   };
 }
 
@@ -415,17 +436,8 @@ async function listSettlementsForStore(userId, { page = 1, pageSize = 20 } = {})
  * payments.service.js#payWithWallet) rather than a read-then-write, so it
  * can't race with any other balance-mutating operation on the same wallet.
  *
- * Phase 6 — liability recovery: BEFORE the wallet credit, `sellerEarning`
- * is run through payout-liabilities.service.js#recoverSellerLiabilities
- * (in this same `tx`), which FIFO-recovers as much as possible against
- * the seller's OUTSTANDING SellerPayoutLiability rows and returns
- * whatever remains. Only that remainder is added to Wallet.balance — the
- * gross `sellerEarning` itself, and everything computed from it
- * (OrderItemSettlement's snapshot, commission), is completely unchanged;
- * only how much of it reaches the wallet differs. For a seller with no
- * outstanding liability this is a no-op (remainder === sellerEarning),
- * so this function's behavior for such sellers is unchanged from before
- * Phase 6.
+ * S2 records the gross seller credit and separate liability recoveries
+ * inside this transaction. Only the net increase is available at commit.
  */
 async function settleDeliveredOrder(tx, order) {
   // One rule snapshot and one instant for every item of this order.
@@ -479,51 +491,9 @@ async function settleDeliveredOrder(tx, order) {
       sellerEarning,
     });
 
-    // History shows the gross earning as a CREDIT and each liability recovery
-    // below as its own DEBIT, so CREDIT - DEBIT equals the balance movement.
-    if (sellerEarning.greaterThan(0)) {
-      // eslint-disable-next-line no-await-in-loop
-      const wallet = await tx.wallet.findUnique({ where: { userId: store.sellerId } });
-      if (!wallet) throw ApiError.internal('کیف پول فروشنده برای تسویه یافت نشد');
-      // eslint-disable-next-line no-await-in-loop
-      await tx.walletTransaction.create({
-        data: {
-          walletId: wallet.id,
-          type: 'CREDIT',
-          amount: sellerEarning,
-          reason: `تسویه سفارش ${order.orderNumber}`,
-          refId: item.id,
-        },
-      });
-    }
-
-    // Phase 6: recover as much of this earning as possible against the
-    // seller's OUTSTANDING liabilities (FIFO) BEFORE crediting anything —
-    // see recoverSellerLiabilities' own comment for why this happens
-    // first rather than crediting the gross amount and debiting after
-    // (avoids a temporary wallet inflation that was never really
-    // available to the seller). No-op (remainingSellerEarning ===
-    // sellerEarning) when the seller has no outstanding liability.
-    // eslint-disable-next-line no-await-in-loop
-    const { remainingSellerEarning } = await recoverSellerLiabilities(tx, store.sellerId, sellerEarning, settlement.id);
-
-    // Atomic credit — same compare-and-swap-free-but-conditional pattern as
-    // the debit in payments.service.js#payWithWallet, just in the other
-    // direction. A missing wallet (should be impossible — every user gets
-    // one at registration, see auth.service.js/users.service.js/
-    // stores.service.js) surfaces as count !== 1 and throws, rolling back
-    // this whole settlement rather than silently dropping the seller's
-    // earning. Still run even when remainingSellerEarning is 0 (increment
-    // by 0) so the "wallet exists" invariant check below stays identical
-    // to pre-Phase-6 behavior for every seller, liability or not.
-    // eslint-disable-next-line no-await-in-loop
-    const credited = await tx.wallet.updateMany({
-      where: { userId: store.sellerId },
-      data: { balance: { increment: remainingSellerEarning } },
-    });
-    if (credited.count !== 1) {
-      throw ApiError.internal('کیف پول فروشنده برای تسویه یافت نشد');
-    }
+    // The settlement credit and any recovery debits are the account history.
+    const seller = await wallets.readWallet(tx, store.sellerId, 'SELLER');
+    if (!seller.frozen) await recoverSellerLiabilities(tx, store.sellerId, sellerEarning, settlement.id);
   }
 }
 
@@ -646,6 +616,7 @@ async function updateStatus(orderId, status, actor) {
         const idempotencyKey = `cancel-refund:${succeededPayment.id}`;
         if (succeededPayment.method === 'WALLET') {
           const refund = await refundWallet(succeededPayment.id, succeededPayment.amount, idempotencyKey, actor, 'PRE_DELIVERY_CANCELLATION', tx);
+          if (refund.reviewRequired) continue;
           // Ledger — PAYMENT_REVERSED (WALLET): posted immediately, in the
           // SAME transaction as refundWallet's own wallet credit above —
           // unlike a GATEWAY reversal, a WALLET refund's money movement is
@@ -673,11 +644,11 @@ async function updateStatus(orderId, status, actor) {
         }
       }
     }
+    await logAdminActivity(actor.id, `تغییر وضعیت سفارش ${order.orderNumber} به ${STATUS_LABELS[status]}`, { orderId, status }, tx);
     return tx.order.findUnique({ where: { id: orderId } });
   });
 
   if (settled) {
-    await logAdminActivity(actor.id, `تغییر وضعیت سفارش ${order.orderNumber} به ${STATUS_LABELS[status]}`);
     await pushNotification({
       icon: 'i-truck', text: `وضعیت سفارش ${order.orderNumber} به «${STATUS_LABELS[status]}» تغییر کرد`, scope: 'USER', targetUserId: order.userId,
     });
@@ -843,10 +814,7 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
       // SellerPayoutLiability now links back to the exact refund whose
       // clawback produced it — see that column's schema.prisma doc comment
       // — so the refund row must exist before any liability row does).
-      // WALLET credits the customer immediately here, same as before this
-      // reordering; GATEWAY only records a REQUESTED row, same as before —
-      // reordering this earlier changes nothing about either function's own
-      // behavior, only when refund.id becomes available to this function.
+      // WALLET pays through the journal below. Unproven claims stop at review.
       // A delivered order's item refunds never include shipping (it's
       // non-refundable post-delivery — see this function's docstring), so
       // "fully refunded" for THIS payment means every item's gross amount
@@ -865,8 +833,11 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
       }
 
       const refund = payment.method === 'WALLET'
-        ? await refundWallet(payment.id, totalCustomerRefund, storedKey, actor, 'POST_DELIVERY_REFUND', tx, order.subtotal)
-        : await refundGateway(payment.id, totalCustomerRefund, storedKey, actor, 'POST_DELIVERY_REFUND', tx);
+        ? await refundWallet(payment.id, totalCustomerRefund, storedKey, actor, 'POST_DELIVERY_REFUND', tx, order.subtotal, Object.fromEntries([...requestedQty].sort()))
+        : await refundGateway(payment.id, totalCustomerRefund, storedKey, actor, 'POST_DELIVERY_REFUND', tx, retryOf);
+      await logAdminActivity(actor.id, `استرداد سفارش ${orderId} (${refundLines.length} قلم)`,
+        { orderId, recordId: refund.id, reviewRequired: Boolean(refund.reviewRequired) }, tx);
+      if (refund.reviewRequired) return { refund, itemsRefunded: 0, reviewRequired: true };
 
       // Pass 2 — the money movement. The customer refund must be able to
       // complete even if a seller's wallet can no longer fully cover their
@@ -901,45 +872,12 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
       for (const [storeId, { sellerId, amount }] of storeDebits) {
         if (!sellerFundsLeft.has(sellerId)) {
           // eslint-disable-next-line no-await-in-loop
-          sellerFundsLeft.set(sellerId, await getSellerAvailableFunds(tx, sellerId));
+          sellerFundsLeft.set(sellerId, await getSellerAvailableFunds(tx, sellerId, refund.obligationId));
         }
         // eslint-disable-next-line no-await-in-loop
-        const wallet = await tx.wallet.findUnique({ where: { userId: sellerId } });
-        if (!wallet) throw ApiError.internal('کیف پول فروشنده برای استرداد یافت نشد');
-
-        // Never more than the seller's own Ledger funds: the rest of the shared
-        // wallet may be this user's customer money.
-        const collected = Prisma.Decimal.max(0, Prisma.Decimal.min(amount, sellerFundsLeft.get(sellerId), wallet.balance));
+        const collected = Prisma.Decimal.max(0, Prisma.Decimal.min(amount, sellerFundsLeft.get(sellerId)));
         const shortfall = amount.minus(collected);
         sellerFundsLeft.set(sellerId, sellerFundsLeft.get(sellerId).minus(collected));
-
-        if (collected.greaterThan(0)) {
-          // eslint-disable-next-line no-await-in-loop
-          const debited = await tx.wallet.updateMany({
-            where: { userId: sellerId, balance: { gte: collected } },
-            data: { balance: { decrement: collected } },
-          });
-          if (debited.count !== 1) {
-            throw ApiError.conflict('استرداد دیگری هم‌زمان روی کیف پول این فروشنده در حال انجام است؛ لطفاً دوباره تلاش کنید');
-          }
-        }
-
-        if (collected.greaterThan(0)) {
-          // eslint-disable-next-line no-await-in-loop
-          const sellerWallet = await tx.wallet.findUnique({ where: { userId: sellerId } });
-          // eslint-disable-next-line no-await-in-loop
-          await tx.walletTransaction.create({
-            data: {
-              walletId: sellerWallet.id,
-              type: 'DEBIT',
-              amount: collected,
-              reason: shortfall.greaterThan(0)
-                ? `استرداد جزئی سفارش ${order.orderNumber} (مابقی به‌عنوان بدهی فروشنده ثبت شد)`
-                : `استرداد سفارش ${order.orderNumber}`,
-              refId: storeId,
-            },
-          });
-        }
 
         if (shortfall.greaterThan(0)) {
           anyShortfall = true;
@@ -1040,9 +978,10 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
 
         finalRefund = await tx.paymentRefund.update({ where: { id: refund.id }, data: { ledgerStatus: 'POSTED' } });
       } else {
+        const ledgerHold = await refundHold(tx, refund.id, actor.id, storeResults.values(), 'reserve');
         finalRefund = await tx.paymentRefund.update({
           where: { id: refund.id },
-          data: { ledgerStatus: anyShortfall ? 'SHORTFALL_HELD' : 'POSTABLE' },
+          data: { ledgerHold, ledgerStatus: anyShortfall ? 'SHORTFALL_HELD' : 'POSTABLE' },
         });
       }
 
@@ -1068,7 +1007,7 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
   } catch (err) {
     // A concurrent request with the SAME key may have committed first:
     // return its result instead of an error.
-    const duplicateKey = err.code === 'P2002' && err.meta?.target?.includes('idempotencyKey');
+    const duplicateKey = err.code === 'P2002' && ['idempotencyKey', 'sourceKey'].some((key) => err.meta?.target?.includes(key));
     if (err.code === 'P2034' || duplicateKey) {
       const replay = await findRefundReplay(prisma, storedKey, requestedQty);
       if (replay) return replay;
@@ -1082,7 +1021,6 @@ async function refundDeliveredOrder(orderId, items, reason, actor, idempotencyKe
     throw err;
   }
 
-  if (!result.replayed) await logAdminActivity(actor.id, `استرداد سفارش ${orderId} (${result.itemsRefunded} قلم)`);
   return result;
 }
 

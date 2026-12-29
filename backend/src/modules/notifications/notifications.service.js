@@ -107,6 +107,17 @@ async function markAllRead(userId, user) {
   return unread.length;
 }
 
+// Financial transactions have committed before these calls. Delivery
+// failure must not turn a committed operation into an apparent failure.
+async function notifyFinancialResult(payload) {
+  try {
+    await pushNotification(payload);
+  } catch (err) {
+    require('../../utils/logger').error(`Financial notification failed: ${err.message}`);
+  }
+}
+
 module.exports = {
+  notifyFinancialResult,
   pushNotification, getVisibleForUser, dismiss, markRead, markAllRead,
 };

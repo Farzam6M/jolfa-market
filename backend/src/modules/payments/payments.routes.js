@@ -19,6 +19,7 @@ router.post('/gateway/callback', gatewayCallbackLimiter, verifyGatewaySignature,
 
 router.use(authenticate);
 router.post('/', requirePermission(PERMISSIONS.PAYMENTS_CREATE_SELF), validate({ body: paySchema }), controller.pay);
+router.get('/wallet/seller', requirePermission(PERMISSIONS.WALLET_READ_SELF), requirePermission(PERMISSIONS.WALLET_WITHDRAW_SELF), controller.getSellerWallet);
 router.get('/wallet', requirePermission(PERMISSIONS.WALLET_READ_SELF), controller.getWallet);
 // Admin-only: browse payments across all users/orders (was previously unwired dead permission).
 router.get('/', requirePermission(PERMISSIONS.PAYMENTS_READ_ANY), validate({ query: listQuerySchema }), controller.list);

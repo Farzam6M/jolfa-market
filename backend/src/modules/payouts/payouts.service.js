@@ -1,13 +1,13 @@
-const crypto = require('crypto');
+const wallets = require('../ledger/wallets');
 const { Prisma } = require('@prisma/client');
 const { prisma } = require('../../config/database');
 const ApiError = require('../../utils/ApiError');
 const logger = require('../../utils/logger');
-const { pushNotification } = require('../notifications/notifications.service');
+const { notifyFinancialResult: pushNotification } = require('../notifications/notifications.service');
 const { logAdminActivity } = require('../admin/admin.service');
 const { getOutstandingLiabilityTotal } = require('../payout-liabilities/payout-liabilities.service');
 const { postPayoutReserve, postPayoutRelease, postPayoutProcessed } = require('../ledger/ledger.service');
-const { getSellerAvailableFunds } = require('../ledger/seller-funds');
+const { getSellerAvailableFunds, sellerFunds } = require('../ledger/seller-funds');
 const { findReservationProblem } = require('../ledger/payout-reservation');
 const { LEDGER_CURRENCY, PLATFORM_LEDGER_OWNER_ID } = require('../ledger/ledger.constants');
 const { runSerializable } = require('../../utils/serializable');
@@ -130,7 +130,8 @@ function replayOrConflict(existing, sellerId, payload) {
 }
 
 async function createPayout(sellerId, payload, actor) {
-  const idempotencyKey = payload.idempotencyKey || crypto.randomUUID();
+  const { idempotencyKey } = payload;
+  if (!idempotencyKey) throw ApiError.badRequest('Missing payout intent');
 
   const existing = await prisma.payoutRequest.findUnique({ where: { idempotencyKey } });
   // Idempotent replay — no second reservation, no duplicate row.
@@ -150,6 +151,7 @@ async function createPayout(sellerId, payload, actor) {
     try {
       // eslint-disable-next-line no-await-in-loop
       return await prisma.$transaction(async (tx) => {
+        await wallets.requireEligibleSeller(tx, sellerId);
         const payoutRequest = await tx.payoutRequest.create({
           data: {
             sellerId,
@@ -177,43 +179,15 @@ async function createPayout(sellerId, payload, actor) {
         // check, unchanged.
         const required = new Prisma.Decimal(payload.amount).plus(outstandingLiabilityTotal);
 
-        // Wallet.balance also holds customer money, so the SELLER_WALLET
-        // Ledger funds must cover the withdrawal on their own.
         if ((await getSellerAvailableFunds(tx, sellerId)).lessThan(required)) {
           throw ApiError.badRequest('موجودی کیف پول برای برداشت کافی نیست');
         }
 
-        const debited = await tx.wallet.updateMany({
-          where: { userId: sellerId, balance: { gte: required } },
-          data: { balance: { decrement: payload.amount } },
-        });
-        if (debited.count !== 1) {
-          // Same existing error/convention for both "not enough balance at
-          // all" and "enough balance but some of it is reserved for an
-          // outstanding liability" — no new error system, per Phase 6 spec.
-          // A business-level failure, NEVER retried (see catch below).
-          throw ApiError.badRequest('موجودی کیف پول برای برداشت کافی نیست');
-        }
-
-        // Ledger — PAYOUT_RESERVE: mirrors the wallet debit above exactly,
-        // in the SAME transaction. eventId = PayoutRequest.id (see
-        // ledger.service.js#postPayoutReserve's own doc).
         await postPayoutReserve(tx, {
           eventId: payoutRequest.id,
-          actorId: null,
+          actorId: actor.id,
           sellerId,
           amount: payload.amount,
-        });
-
-        const wallet = await tx.wallet.findUnique({ where: { userId: sellerId } });
-        await tx.walletTransaction.create({
-          data: {
-            walletId: wallet.id,
-            type: 'DEBIT',
-            amount: payload.amount,
-            reason: `رزرو مبلغ درخواست برداشت ${payoutRequest.id}`,
-            refId: payoutRequest.id,
-          },
         });
 
         return payoutRequest;
@@ -318,34 +292,16 @@ async function assertValidReservation(tx, payoutRequest) {
  * transaction (`tx`) so the wallet credit and the status transition commit or
  * roll back together.
  */
-async function releaseReservation(tx, payoutRequest, reason) {
+async function releaseReservation(tx, payoutRequest, actorId) {
   await assertValidReservation(tx, payoutRequest);
 
-  const credited = await tx.wallet.updateMany({
-    where: { userId: payoutRequest.sellerId },
-    data: { balance: { increment: payoutRequest.amount } },
-  });
-  if (credited.count !== 1) throw ApiError.internal('کیف پول فروشنده برای بازگشت وجه یافت نشد');
-
-  // Ledger — PAYOUT_RELEASE: mirrors the wallet credit above, same transaction,
-  // eventId = the SAME PayoutRequest.id used at reserve time.
   await postPayoutRelease(tx, {
     eventId: payoutRequest.id,
-    actorId: null,
+    actorId,
     sellerId: payoutRequest.sellerId,
     amount: payoutRequest.amount,
   });
 
-  const wallet = await tx.wallet.findUnique({ where: { userId: payoutRequest.sellerId } });
-  await tx.walletTransaction.create({
-    data: {
-      walletId: wallet.id,
-      type: 'CREDIT',
-      amount: payoutRequest.amount,
-      reason,
-      refId: payoutRequest.id,
-    },
-  });
 }
 
 /**
@@ -371,19 +327,22 @@ async function approvePayout(id, actor) {
     // stays REQUESTED.
     const pending = await tx.payoutRequest.findUnique({ where: { id } });
     if (pending?.status === 'REQUESTED') {
+      await wallets.requireEligibleSeller(tx, pending.sellerId);
       await assertValidReservation(tx, pending);
-      const remaining = await getSellerAvailableFunds(tx, pending.sellerId);
-      if (remaining.lessThan(0)) {
+      const { available: remaining, blocked } = await sellerFunds(tx, pending.sellerId);
+      if (blocked || remaining.lessThan(0)) {
         throw ApiError.conflict('منشأ وجه این درخواست برداشت قابل تأیید نیست؛ نیاز به بررسی دستی دارد');
       }
       if (remaining.lessThan(await getOutstandingLiabilityTotal(tx, pending.sellerId))) {
         throw ApiError.conflict('موجودی فروشنده بدهی‌های معوق او را پوشش نمی‌دهد؛ این درخواست برداشت قابل تأیید نیست');
       }
     }
-    return tx.payoutRequest.updateMany({
+    const change = await tx.payoutRequest.updateMany({
       where: { id, status: 'REQUESTED' },
       data: { status: 'APPROVED', approvedById: actor.id, approvedAt: new Date() },
     });
+    if (change.count) await logAdminActivity(actor.id, `تأیید درخواست برداشت ${id}`, { id }, tx);
+    return change;
   });
 
   const payoutRequest = await prisma.payoutRequest.findUnique({ where: { id } });
@@ -393,7 +352,6 @@ async function approvePayout(id, actor) {
     return payoutRequest; // Idempotent replay — already APPROVED, no second side effect.
   }
 
-  await logAdminActivity(actor.id, `تأیید درخواست برداشت ${payoutRequest.id}`);
   await pushNotification({
     icon: 'i-wallet', text: 'درخواست برداشت وجه شما تأیید شد و در انتظار واریز است', scope: 'USER', targetUserId: payoutRequest.sellerId,
   });
@@ -430,11 +388,11 @@ async function rejectPayout(id, reason, actor) {
       return payoutRequest; // Idempotent replay — already REJECTED, no second credit.
     }
 
-    await releaseReservation(tx, payoutRequest, `بازگشت وجه درخواست برداشت رد شده ${payoutRequest.id}`);
+    await logAdminActivity(actor.id, `رد درخواست برداشت ${id}`, { id }, tx);
+    await releaseReservation(tx, payoutRequest, actor.id);
     return payoutRequest;
   });
 
-  await logAdminActivity(actor.id, `رد درخواست برداشت ${result.id}`);
   await pushNotification({
     icon: 'i-wallet', text: 'درخواست برداشت وجه شما رد شد و مبلغ به کیف پول شما بازگشت', scope: 'USER', targetUserId: result.sellerId,
   });
@@ -448,7 +406,9 @@ async function rejectPayout(id, reason, actor) {
  * Same atomic-claim convention as approvePayout; a claim miss is resolved
  * via assertIdempotentOrThrowInvalidTransition (Phase 5 Fix #3).
  */
-async function markProcessed(id, actor) {
+async function markProcessed(id, actor, reference) {
+  const bankReference = typeof reference === 'string' && reference.trim();
+  if (!bankReference || bankReference.length > 200) throw ApiError.badRequest('شماره پیگیری بانکی الزامی است');
   const payoutRequest = await runSerializable(async (tx) => {
     // Checked before the claim, which would otherwise be part of what is judged.
     // No overdraft check here: this records a transfer that already happened,
@@ -458,22 +418,24 @@ async function markProcessed(id, actor) {
 
     const claimed = await tx.payoutRequest.updateMany({
       where: { id, status: 'APPROVED' },
-      data: { status: 'PROCESSED', processedById: actor.id, processedAt: new Date() },
+      data: { status: 'PROCESSED', bankReference, processedById: actor.id, processedAt: new Date() },
     });
 
     const row = await tx.payoutRequest.findUnique({ where: { id } });
     if (!row) throw ApiError.notFound('درخواست برداشت یافت نشد');
     if (claimed.count === 0) {
       assertIdempotentOrThrowInvalidTransition(row, 'PROCESSED');
+      if (row.bankReference !== bankReference) throw ApiError.conflict('Bank reference mismatch');
       return row; // Idempotent replay — already PROCESSED, no second side effect, no second Journal.
     }
 
     // Ledger — PAYOUT_PROCESSED: only posted when this call actually won
     // the APPROVED -> PROCESSED claim above, in the SAME transaction.
     // eventId = the SAME PayoutRequest.id used at reserve/release time.
+    await logAdminActivity(actor.id, `ثبت واریز درخواست برداشت ${id}`, { id }, tx);
     await postPayoutProcessed(tx, {
       eventId: row.id,
-      actorId: null,
+      actorId: actor.id,
       sellerId: row.sellerId,
       amount: row.amount,
     });
@@ -481,7 +443,6 @@ async function markProcessed(id, actor) {
     return row;
   });
 
-  await logAdminActivity(actor.id, `ثبت واریز درخواست برداشت ${payoutRequest.id}`);
   await pushNotification({
     icon: 'i-wallet', text: 'مبلغ درخواست برداشت شما با موفقیت واریز شد', scope: 'USER', targetUserId: payoutRequest.sellerId,
   });
@@ -506,6 +467,14 @@ async function markFailed(id, failureReason, actor) {
   if (!payoutRequest) throw ApiError.notFound('درخواست برداشت یافت نشد');
   if (payoutRequest.status === 'APPROVED') {
     if (typeof failureReason !== 'string' || !failureReason.trim()) throw ApiError.badRequest('دلیل شکست الزامی است');
+    // Persist the uncertainty without releasing the reservation or claiming failure.
+    await runSerializable(async (tx) => {
+      const marked = await tx.payoutRequest.updateMany({
+        where: { id, status: 'APPROVED', investigationAt: null },
+        data: { investigationReason: failureReason.trim(), investigationAt: new Date(), investigationById: actor.id },
+      });
+      if (marked.count) await logAdminActivity(actor.id, `بررسی واریز ${id}`, { id }, tx);
+    });
     logger.warn(`Payout ${id}: mark-failed by ${actor.id} refused; bank transfer status cannot be established`);
     throw ApiError.conflict('وضعیت واریز بانکی این درخواست قابل احراز نیست؛ مبلغ آزاد نمی‌شود و نیاز به بررسی دستی دارد');
   }
