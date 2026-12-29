@@ -184,9 +184,15 @@ function sumByDirection(legs, direction) {
  *   real `now()` — no other caller in this codebase passes it.
  * @returns {Promise<{journal: object, entries: object[], idempotentReplay: boolean}>}
  */
-async function postJournal(tx, {
+// Only the dedicated refund builder may mix wallet debits and credits.
+// A caller-provided event label alone cannot authorize wallet movement.
+function postJournal(tx, params) {
+  return postInternal(tx, params, false);
+}
+
+async function postInternal(tx, {
   eventType, eventId, actorId = null, currency = LEDGER_CURRENCY, legs, createdAt,
-}) {
+}, fromRefund) {
   if (!tx) throw ApiError.internal('postJournal requires an in-flight transaction client');
   if (!eventType) throw ApiError.badRequest('postJournal requires eventType');
   if (!eventId) throw ApiError.badRequest('postJournal requires eventId');
@@ -214,6 +220,16 @@ async function postJournal(tx, {
   const accounts = await tx.account.findMany({ where: { id: { in: ids } } });
   if (ids.length !== accounts.length || ids.length < 2 || accounts.some((a) => a.currency !== currency)) {
     throw ApiError.conflict('Invalid journal accounts or currency');
+  }
+  const walletTypes = new Map(accounts.filter((a) =>
+    ['SELLER_WALLET', 'CUSTOMER_WALLET'].includes(a.ownerType)).map((a) => [a.id, a.ownerType]));
+  const walletLegs = legs.filter((l) => walletTypes.has(l.accountId));
+  const debits = walletLegs.filter((l) => l.direction === 'DEBIT');
+  const credits = walletLegs.filter((l) => l.direction === 'CREDIT');
+  if (debits.length && credits.length && !(fromRefund && eventType === 'REFUND'
+    && credits.length === 1 && walletTypes.get(credits[0].accountId) === 'CUSTOMER_WALLET'
+    && debits.every((l) => walletTypes.get(l.accountId) === 'SELLER_WALLET'))) {
+    throw ApiError.forbidden('Wallet transfers are disabled');
   }
   const canonical = (rows) => JSON.stringify(rows.map((l) => JSON.stringify([
     l.accountId, l.direction, new Prisma.Decimal(l.amount).toFixed(),
@@ -800,13 +816,13 @@ async function postRefund(tx, {
     legs.push({ accountId: revenueAccount.id, direction: 'DEBIT', amount: commissionAmount });
   }
 
-  const result = await postJournal(tx, {
+  const result = await postInternal(tx, {
     eventType: 'REFUND',
     eventId,
     actorId,
     currency,
     legs,
-  });
+  }, true);
 
   // P2.9 — resolve each shortfalling store's own PLATFORM_RECEIVABLE
   // LedgerEntry. Matched by (accountId, direction, amount) against
