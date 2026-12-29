@@ -210,13 +210,13 @@ function assertValidCombo(merged) {
   }
 }
 
-async function assertReferencesExist({ sellerId, categoryId }) {
+async function assertReferencesExist({ sellerId, categoryId }, db = prisma) {
   if (sellerId) {
-    const store = await prisma.store.findUnique({ where: { id: sellerId } });
+    const store = await db.store.findUnique({ where: { id: sellerId } });
     if (!store) throw ApiError.badRequest('فروشگاه یافت نشد');
   }
   if (categoryId) {
-    const category = await prisma.category.findUnique({ where: { id: categoryId } });
+    const category = await db.category.findUnique({ where: { id: categoryId } });
     if (!category) throw ApiError.badRequest('دسته‌بندی یافت نشد');
   }
 }
@@ -280,36 +280,10 @@ async function create(data, actor) {
 }
 
 async function update(id, data, actor) {
-  const existing = await prisma.commissionRule.findUnique({ where: { id } });
-  if (!existing) throw ApiError.notFound('قانون کمیسیون یافت نشد');
-
-  // Merge onto the existing row so combo validation always sees the full
-  // resulting record, not just whatever subset of fields this PATCH sent.
-  // This pre-check is read-only validation (bad scope/reference combos) —
-  // it doesn't touch the active-GLOBAL invariant, so it doesn't need to be
-  // inside the race-protected transaction below.
-  const merged = {
-    scope: data.scope !== undefined ? data.scope : existing.scope,
-    sellerId: data.sellerId !== undefined ? data.sellerId : existing.sellerId,
-    categoryId: data.categoryId !== undefined ? data.categoryId : existing.categoryId,
-    campaignStartAt: data.campaignStartAt !== undefined ? data.campaignStartAt : existing.campaignStartAt,
-    campaignEndAt: data.campaignEndAt !== undefined ? data.campaignEndAt : existing.campaignEndAt,
-  };
-  assertValidCombo(merged);
-  await assertReferencesExist(merged);
-
-  // F2: the "would this leave zero active GLOBAL rules?" check and the
-  // mutation that could cause it must be one atomic, concurrency-safe
-  // operation — a plain count-then-update (as this used to be) lets two
-  // concurrent requests each see "2 active" and each proceed, jointly
-  // deactivating both and leaving zero. Runs at Serializable isolation, the
-  // same pattern already used in this codebase for "aggregate read, then
-  // act on it" races (orders.service.js#refundDeliveredOrder,
-  // payouts.service.js#createPayout): re-reads `existing` and performs the
-  // guard's count INSIDE the transaction (via `tx`, not `prisma`), so
-  // Postgres's serialization-failure detection aborts one of two
-  // concurrently-conflicting transactions (Prisma P2034) rather than
-  // letting both pass the check.
+  // Build and validate exactly the patch being applied against the same
+  // serializable snapshot used by the last-active-global guard.
+  const fields = ['scope', 'sellerId', 'categoryId', 'campaignStartAt', 'campaignEndAt', 'rate', 'priority', 'isActive'];
+  const patch = Object.fromEntries(fields.filter((key) => data[key] !== undefined).map((key) => [key, data[key]]));
   let before;
   let updated;
   try {
@@ -317,8 +291,11 @@ async function update(id, data, actor) {
       const current = await tx.commissionRule.findUnique({ where: { id } });
       if (!current) throw ApiError.notFound('قانون کمیسیون یافت نشد');
 
-      const willBeActive = data.isActive !== undefined ? data.isActive : current.isActive;
-      const willBeGlobal = (data.scope !== undefined ? data.scope : current.scope) === 'GLOBAL';
+      const merged = { ...current, ...patch };
+      assertValidCombo(merged);
+      await assertReferencesExist(merged, tx);
+      const willBeActive = merged.isActive;
+      const willBeGlobal = merged.scope === 'GLOBAL';
       const wasActiveGlobal = current.scope === 'GLOBAL' && current.isActive;
       // Only need to guard when this update would take an active GLOBAL rule
       // out of the active-GLOBAL pool (by deactivating it or by rescoping it away).
@@ -328,16 +305,7 @@ async function update(id, data, actor) {
 
       const updatedRow = await tx.commissionRule.update({
         where: { id },
-        data: {
-          ...(data.scope !== undefined ? { scope: data.scope } : {}),
-          ...(data.sellerId !== undefined ? { sellerId: data.sellerId } : {}),
-          ...(data.categoryId !== undefined ? { categoryId: data.categoryId } : {}),
-          ...(data.campaignStartAt !== undefined ? { campaignStartAt: data.campaignStartAt } : {}),
-          ...(data.campaignEndAt !== undefined ? { campaignEndAt: data.campaignEndAt } : {}),
-          ...(data.rate !== undefined ? { rate: data.rate } : {}),
-          ...(data.priority !== undefined ? { priority: data.priority } : {}),
-          ...(data.isActive !== undefined ? { isActive: data.isActive } : {}),
-        },
+        data: patch,
       });
       // `current` is captured pre-mutation, inside the same transaction that
       // performs the update, so it reflects the exact row state the update
@@ -350,6 +318,7 @@ async function update(id, data, actor) {
     // that also touched the active-GLOBAL count — same 409 convention as
     // refundDeliveredOrder/createPayout's identical P2034 handling; safe to
     // retry once the winning request's result is visible.
+    if (err.code === 'P2003') throw ApiError.conflict('اطلاعات مرتبط با قانون تغییر کرده است');
     if (err.code === 'P2034') throw ApiError.conflict('عملیات دیگری هم‌زمان روی قوانین کمیسیون سراسری در حال انجام است؛ لطفاً دوباره تلاش کنید');
     throw err;
   }
@@ -382,9 +351,6 @@ async function update(id, data, actor) {
 }
 
 async function remove(id, actor) {
-  const existingPre = await prisma.commissionRule.findUnique({ where: { id } });
-  if (!existingPre) throw ApiError.notFound('قانون کمیسیون یافت نشد');
-
   // F2: same race as update() above — the "is this the last active GLOBAL
   // rule?" check and the delete itself must be one atomic operation, or two
   // concurrent deletes of two different active GLOBAL rules can each see
@@ -400,10 +366,15 @@ async function remove(id, actor) {
         await assertNotRemovingLastActiveGlobal(id, tx);
       }
 
+      if (await tx.orderItemSettlement.findFirst({ where: { commissionRuleId: id }, select: { id: true } })) {
+        throw ApiError.conflict('این قانون در تسویه استفاده شده است؛ به جای حذف آن را غیرفعال کنید');
+      }
       await tx.commissionRule.delete({ where: { id } });
       return current;
     }, { isolationLevel: 'Serializable' });
   } catch (err) {
+    // A concurrent delivery may have linked a settlement after the read.
+    if (err.code === 'P2003') throw ApiError.conflict('قانون استفاده‌شده در تسویه قابل حذف نیست');
     if (err.code === 'P2034') throw ApiError.conflict('عملیات دیگری هم‌زمان روی قوانین کمیسیون سراسری در حال انجام است؛ لطفاً دوباره تلاش کنید');
     throw err;
   }

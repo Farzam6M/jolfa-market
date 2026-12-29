@@ -701,9 +701,8 @@ model CommissionRule {
 // commissionRate, grossAmount, commissionAmount, and sellerEarning never
 // change afterwards, even if the CommissionRule that produced them is
 // later edited or deactivated. commissionRuleId is kept only for audit
-// traceability (which rule fired) and is nullable / ON DELETE SET NULL so
-// a rule being removed later can never take a historical settlement's
-// numbers down with it.
+// traceability. Keep legacy NULLs but prevent deletion of referenced rules.
+// Deactivate retired rules. Never recalculate from the mutable rule.
 model OrderItemSettlement {
   id     String @id @default(uuid())
 
@@ -729,7 +728,7 @@ model OrderItemSettlement {
 
   // Traceability only — never re-read to recompute past settlements.
   commissionRuleId String?
-  commissionRule   CommissionRule? @relation(fields: [commissionRuleId], references: [id], onDelete: SetNull)
+  commissionRule   CommissionRule? @relation(fields: [commissionRuleId], references: [id], onDelete: Restrict)
 
   settledAt DateTime @default(now())
   createdAt DateTime @default(now())

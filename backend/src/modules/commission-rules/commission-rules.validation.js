@@ -1,3 +1,4 @@
+const { Prisma } = require('@prisma/client');
 const { z } = require('zod');
 
 // isActive is intentionally accepted on both create and update (unlike the
@@ -28,7 +29,7 @@ const baseFields = {
   // the same conditional-requirement pattern already used there for
   // sellerId/categoryId/campaignStartAt/campaignEndAt.
   rate: z.number().min(0, 'نرخ کمیسیون نمی‌تواند منفی باشد').max(100, 'نرخ کمیسیون نمی‌تواند بیشتر از ۱۰۰ باشد')
-    .refine((v) => Math.round(v * 100) === v * 100, 'نرخ کمیسیون حداکثر تا دو رقم اعشار مجاز است')
+    .refine((v) => Number.isFinite(v) && new Prisma.Decimal(String(v)).decimalPlaces() <= 2, 'نرخ کمیسیون حداکثر تا دو رقم اعشار مجاز است')
     .optional(),
   priority: z.number().int('اولویت باید عدد صحیح باشد').optional(),
   isActive: z.boolean().optional(),

@@ -16,6 +16,7 @@
  * Loads whole tables into memory: meant for the current data volume.
  */
 
+const { inspectCommissionRefunds } = require('./lib/commission-refunds');
 const { inspectSettlements, inspectOutcomes } = require('./lib/payout-audit');
 const { Prisma } = require('@prisma/client');
 const { prisma } = require('../src/config/database');
@@ -138,6 +139,7 @@ async function reconcile(tx) {
     }
   });
 
+  inspectCommissionRefunds({ refunds, settlements, items, accountById, journal, report, findings, manualReview });
   inspectSettlements({ settlements, payments, orders, items, stores, accountById, journal, report, findings, manualReview });
   inspectOutcomes({ payouts, report, findings, manualReview });
   settlements.forEach((s) => {
