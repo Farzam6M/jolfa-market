@@ -2271,8 +2271,7 @@
         <div class="dash-grid">
           <div class="dash-card">
             <h3>رشد سفارش‌ها (هفتگی)</h3>
-            <div class="mini-chart"><div class="bar" style="height:35%"></div><div class="bar" style="height:50%"></div><div class="bar" style="height:48%"></div><div class="bar" style="height:70%"></div><div class="bar" style="height:62%"></div><div class="bar" style="height:85%"></div><div class="bar" style="height:95%"></div></div>
-            <div style="display:flex;justify-content:space-between;font-size:10px;color:var(--gray-400);margin-top:7px;"><span>شنبه</span><span>یکشنبه</span><span>دوشنبه</span><span>سه شنبه</span><span>چهار شنبه</span><span>پنجشنبه</span><span>جمعه</span></div>
+            <div id="weeklyOrders" aria-live="polite"></div>
           </div>
           <div class="dash-card">
             <h3>آخرین فعالیت‌ها</h3>
@@ -3539,6 +3538,36 @@ async function fetchAdminOverviewFromApi() {
     return null;
   }
 }
+let weeklyOrdersRequest = 0;
+function renderWeeklyOrders(target, week) {
+  if (!week || week.days?.length !== 7) {
+    target.textContent = 'دریافت آمار هفتگی ناموفق بود.';
+    return;
+  }
+  const names = ['شنبه', 'یکشنبه', 'دوشنبه', 'سه‌شنبه', 'چهارشنبه', 'پنجشنبه', 'جمعه'];
+  const period = week.from + ' تا ' + week.to + ' (UTC)';
+  if (!week.total && !week.previous) {
+    target.textContent = period + ' · در این هفته و هفتهٔ قبل سفارشی ثبت نشده است.';
+    return;
+  }
+  const change = week.changePercent;
+  const comparison = change === null ? 'درصد رشد با مبنای صفر تعریف نمی‌شود'
+    : change === 0 ? 'بدون تغییر در دقت نمایش'
+    : Math.abs(change).toLocaleString('fa-IR') + '٪ ' + (change > 0 ? 'افزایش' : 'کاهش');
+  target.innerHTML = `
+    <div style="font-size:12px">همهٔ سفارش‌های ثبت‌شده · ${escapeHtml(period)}</div>
+    <div>${fa(week.total)} سفارش · هفتهٔ قبل ${fa(week.previous)} · ${comparison}</div>
+    <div style="overflow-x:auto">
+      <div style="min-width:330px" dir="rtl">
+        <div class="mini-chart" aria-hidden="true">${week.days.map(day =>
+          `<div class="bar" style="height:${Number(day.height)}%"></div>`).join('')}</div>
+        <div style="display:flex;gap:5px;padding:0 4px;font-size:10px;text-align:center;margin-top:7px">
+          ${week.days.map((day, i) => `<span style="flex:1;min-width:0">${names[i]}<br>${fa(day.value)}</span>`).join('')}
+        </div>
+      </div>
+    </div>`;
+}
+
 async function renderAdminOverviewStats() {
   const storesEl = document.getElementById('statActiveStores');
   const usersEl = document.getElementById('statRegisteredUsers');
@@ -3551,7 +3580,11 @@ async function renderAdminOverviewStats() {
   const user = getCurrentUser();
   if (!user || (user.role !== 'admin' && user.role !== 'super_admin')) return;
 
+  const weekly = document.getElementById('weeklyOrders');
+  const request = ++weeklyOrdersRequest;
+  weekly.textContent = 'در حال دریافت آمار هفتگی…';
   const stats = await fetchAdminOverviewFromApi();
+  if (request === weeklyOrdersRequest) renderWeeklyOrders(weekly, stats?.weeklyOrders);
   if (!stats) return;
 
   if (storesEl) storesEl.textContent = (stats.activeStores || 0).toLocaleString('fa-IR-u-nu-latn');
@@ -4741,6 +4774,8 @@ function redirectAfterLogin(user) {
    نشان می‌دهد تا برای کاربر گیج‌کننده نباشد. امضای تابع همان قبلی
    (بدون آرگومان) هم کار می‌کند — همهٔ onclick="doLogout()" موجود دست‌نخورده. */
 async function doLogout(reason) {
+  ++weeklyOrdersRequest;
+  document.getElementById('weeklyOrders').textContent = '';
   ++reportRequest;
   document.getElementById('reportResults').textContent = '';
   const refreshToken = getRefreshToken();
