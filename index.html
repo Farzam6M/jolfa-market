@@ -1425,7 +1425,7 @@
       </div>
     </div>
 
-    <p>شارژ آنلاین و انتقال وجه غیرفعال است.</p>
+    <p>شارژ آنلاین تا راه‌اندازی درگاه پرداخت در دسترس نیست. انتقال بین کیف پول‌ها مجاز نیست.</p>
 
     <div class="dash-card" style="margin-top:18px;">
       <h3>تراکنش‌های اخیر</h3>
@@ -12207,7 +12207,6 @@ function closeMobileDashDetail(btn) {
 
 /* ══════════════════ WALLET ENGINE ══════════════════ */
 const WALLET_KEY = 'jm_wallet';
-let selectedChargeAmount = 0;
 
 function fa(n) {
   const value = String(n ?? 0);
@@ -12227,16 +12226,6 @@ async function fetchMyWalletApi(side = 'CUSTOMER', cursor) {
     const w = await authApiFetch(url + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''), { method: 'GET' });
     return getCurrentUser()?.id === owner && w?.side === side && w.currency === 'TMN' ? w : null;
   } catch { return null; }
-}
-function selectChargeAmount(el, amt) {
-  document.querySelectorAll('.charge-chip').forEach(c => c.classList.remove('act'));
-  el.classList.add('act');
-  selectedChargeAmount = amt;
-  const input = document.getElementById('chargeAmountInput');
-  if (input) input.value = amt.toLocaleString('en-US');
-}
-function chargeWallet() {
-  toast('شارژ آنلاین کیف پول هنوز به بک‌اند متصل نشده است');
 }
 function withdrawFromWallet() {
   toast('برداشت از کیف پول هنوز به بک‌اند متصل نشده است');

@@ -18,6 +18,7 @@ const { paySchema, gatewayCallbackSchema, listQuerySchema } = require('./payment
 router.post('/gateway/callback', gatewayCallbackLimiter, verifyGatewaySignature, validate({ body: gatewayCallbackSchema }), controller.gatewayCallback);
 
 router.use(authenticate);
+router.use('/wallet/top-ups', require('../wallet-topups/wallet-topups.routes'));
 router.post('/', requirePermission(PERMISSIONS.PAYMENTS_CREATE_SELF), validate({ body: paySchema }), controller.pay);
 router.get('/wallet/seller', requirePermission(PERMISSIONS.WALLET_READ_SELF), requirePermission(PERMISSIONS.WALLET_WITHDRAW_SELF), controller.getSellerWallet);
 router.get('/wallet', requirePermission(PERMISSIONS.WALLET_READ_SELF), controller.getWallet);

@@ -41,6 +41,7 @@ async function reconcile(tx) {
   const settlements = byId(await tx.orderItemSettlement.findMany());
   const stores = byId(await tx.store.findMany({ select: { id: true, sellerId: true } }));
   const liabilities = byId(await tx.sellerPayoutLiability.findMany());
+  const topUps = byId(await tx.walletTopUp.findMany());
   const payouts = byId(await tx.payoutRequest.findMany());
 
   const historicalPayouts = await tx.historicalPayoutReview.findMany();
@@ -94,6 +95,11 @@ async function reconcile(tx) {
     const id = j.eventId;
     let hasSource = false;
     switch (j.eventType) {
+      case 'WALLET_TOP_UP':
+        // No provider is authorized in S4, even if a row claims success.
+        hasSource = topUps.has(id);
+        report(findings, 'UNAUTHORIZED_TOP_UP_JOURNAL', { journalId: j.id, topUpId: id });
+        break;
       case 'PAYMENT_CONFIRMED': hasSource = ['SUCCESS', 'REFUNDED'].includes(payments.get(id)?.status); break;
       case 'PAYMENT_REVERSED': hasSource = [...refunds.values()].some((r) => r.paymentId === id && r.status === 'PROCESSED' && r.origin !== 'POST_DELIVERY_REFUND'); break;
       case 'BALANCE_CORRECTION':
@@ -287,6 +293,43 @@ async function reconcile(tx) {
   const bindings = await tx.accountWallet.findMany();
   const bound = new Map(bindings.map((w) => [w.accountId, w]));
   const reviews = await tx.legacyWalletReview.findMany();
+  const restricted = new Set(reviews.filter((r) => !r.releasedAt).map((r) => r.userId));
+  const evidence = new Set();
+  const orderReferences = new Set([...payments.values()].map((p) => p.transactionRef).filter(Boolean));
+  for (const t of topUps.values()) {
+    const details = { topUpId: t.id };
+    const w = bound.get(t.walletAccountId);
+    const a = accountById.get(t.walletAccountId);
+    const j = journal('WALLET_TOP_UP', t.id);
+    if (!w || w.side !== 'CUSTOMER' || w.userId !== t.userId || w.currency !== t.currency
+      || a?.ownerType !== CUSTOMER || a.ownerId !== t.userId || a.currency !== 'TMN'
+      || t.currency !== 'TMN' || !t.amount.isInteger() || !t.amount.gt(0)) {
+      report(findings, 'INVALID_TOP_UP_BINDING_OR_AMOUNT', details);
+    }
+    if (t.status === 'PENDING' || t.status === 'REQUIRES_REVIEW' || t.status === 'VERIFIED') {
+      report(manualReview, 'UNRESOLVED_TOP_UP', { ...details, status: t.status });
+    }
+    if (t.verifiedAt || t.verificationReference || t.creditedAt || ['VERIFIED', 'CREDITED'].includes(t.status)) {
+      report(findings, 'TOP_UP_WITHOUT_AUTHORIZED_PROVIDER', details);
+    }
+    if (t.status === 'CREDITED' && !j) report(findings, 'MISSING_TOP_UP_JOURNAL', details);
+    if (j && (t.status !== 'CREDITED' || j.currency !== t.currency || j.entries.length !== 2
+      || !j.entries.some((e) => e.accountId === t.walletAccountId && e.direction === 'CREDIT' && e.amount.eq(t.amount))
+      || !j.entries.some((e) => e.direction === 'DEBIT' && e.amount.eq(t.amount)
+        && accountById.get(e.accountId)?.ownerType === 'PAYMENT_GATEWAY_CLEARING'
+        && accountById.get(e.accountId)?.ownerId === 'PLATFORM'))) {
+      report(findings, 'TOP_UP_JOURNAL_MISMATCH', details);
+    }
+    if ((j || t.status === 'CREDITED') && (restricted.has(t.userId) || a?.status !== 'ACTIVE')) {
+      report(manualReview, 'RESTRICTED_TOP_UP_ACCOUNT', details);
+    }
+    for (const ref of new Set([t.providerReference, t.verificationReference].filter(Boolean))) {
+      const key = JSON.stringify([t.provider, ref]);
+      if (evidence.has(key)) report(findings, 'DUPLICATE_TOP_UP_REFERENCE', details);
+      if (orderReferences.has(ref)) report(manualReview, 'ORDER_TOP_UP_REFERENCE_OVERLAP', details);
+      evidence.add(key);
+    }
+  }
   for (const review of reviews) {
     if (!review.releasedAt) report(manualReview, 'QUARANTINED_POSITION', { userId: review.userId });
     if (!review.releasedAt) {

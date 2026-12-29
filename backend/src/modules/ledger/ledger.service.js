@@ -194,6 +194,9 @@ async function postInternal(tx, {
   eventType, eventId, actorId = null, currency = LEDGER_CURRENCY, legs, createdAt,
 }, fromRefund) {
   if (!tx) throw ApiError.internal('postJournal requires an in-flight transaction client');
+  // A journal label cannot establish external funding. Keep this closed
+  // independently of the order gateway and its callback configuration.
+  if (eventType === 'WALLET_TOP_UP') throw ApiError.forbidden('Wallet funding unavailable');
   if (!eventType) throw ApiError.badRequest('postJournal requires eventType');
   if (!eventId) throw ApiError.badRequest('postJournal requires eventId');
   if (!Array.isArray(legs) || legs.length < 2) {
