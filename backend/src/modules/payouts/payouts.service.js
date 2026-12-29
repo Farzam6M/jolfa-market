@@ -59,9 +59,7 @@ function assertIdempotentOrThrowInvalidTransition(payoutRequest, toState) {
  * again or inserting a duplicate. The same key with a different seller,
  * amount or bank destination is a 409 (see replayOrConflict). This is what stops a retried/
  * double-submitted withdrawal request from double-reserving a seller's
- * balance. Callers may supply their own key (e.g. a client-generated UUID
- * tied to one logical "withdraw" button press); one is generated
- * server-side when omitted.
+ * balance. Clients must supply a stable UUID per withdrawal intent.
  *
  * Concurrency: the upfront `findUnique` above is only a fast-path check —
  * it does NOT close the race window. Two requests sharing the same
@@ -130,12 +128,13 @@ function replayOrConflict(existing, sellerId, payload) {
 }
 
 async function createPayout(sellerId, payload, actor) {
+  if (!actor?.id || actor.id !== sellerId) throw ApiError.forbidden();
   const { idempotencyKey } = payload;
   if (!idempotencyKey) throw ApiError.badRequest('Missing payout intent');
 
   const existing = await prisma.payoutRequest.findUnique({ where: { idempotencyKey } });
   // Idempotent replay — no second reservation, no duplicate row.
-  if (existing) return replayOrConflict(existing, sellerId, payload);
+  if (existing) return publicRow(replayOrConflict(existing, sellerId, payload));
 
   // RC-B: the entire transaction is retried from scratch on P2034 — never
   // just a part of it. Each attempt is a brand-new prisma.$transaction
@@ -152,6 +151,8 @@ async function createPayout(sellerId, payload, actor) {
       // eslint-disable-next-line no-await-in-loop
       return await prisma.$transaction(async (tx) => {
         await wallets.requireEligibleSeller(tx, sellerId);
+        const { account } = await wallets.readWallet(tx, sellerId, 'SELLER');
+        await checkCache(tx, account);
         const payoutRequest = await tx.payoutRequest.create({
           data: {
             sellerId,
@@ -183,13 +184,15 @@ async function createPayout(sellerId, payload, actor) {
           throw ApiError.badRequest('موجودی کیف پول برای برداشت کافی نیست');
         }
 
-        await postPayoutReserve(tx, {
+        const reserve = await postPayoutReserve(tx, {
           eventId: payoutRequest.id,
           actorId: actor.id,
           sellerId,
           amount: payload.amount,
         });
 
+        if (reserve.idempotentReplay) throw ApiError.conflict('Unexpected prior reservation');
+        await assertValidReservation(tx, payoutRequest);
         return payoutRequest;
       }, { isolationLevel: 'Serializable' });
     } catch (err) {
@@ -201,7 +204,7 @@ async function createPayout(sellerId, payload, actor) {
       if (err.code === 'P2002' && err.meta?.target?.includes('idempotencyKey')) {
         // eslint-disable-next-line no-await-in-loop
         const winner = await prisma.payoutRequest.findUnique({ where: { idempotencyKey } });
-        if (winner) return replayOrConflict(winner, sellerId, payload);
+        if (winner) return publicRow(replayOrConflict(winner, sellerId, payload));
       }
       // Serializable conflict (Prisma P2034) — this request lost a race with
       // another concurrent operation touching the same seller's wallet
@@ -235,22 +238,28 @@ async function listMine(sellerId, { status, page = 1, pageSize = 20 } = {}) {
     prisma.payoutRequest.count({ where }),
   ]);
   return {
-    items, total, page, pageSize,
+    items: items.map(publicRow), total, page, pageSize,
   };
 }
 
 /** Admin-only: lists payout requests across all sellers (gated by PAYOUTS_MANAGE at the route layer). */
 async function listAll({
-  status, sellerId, page = 1, pageSize = 20,
+  status, sellerId, bankReference, investigation, page = 1, pageSize = 20,
 } = {}) {
   const where = {
     ...(status ? { status } : {}),
     ...(sellerId ? { sellerId } : {}),
+    ...(bankReference ? { bankReference } : {}),
+    ...(investigation === 'open' ? {
+      status: 'APPROVED', dispatchReady: false,
+    } : {}),
   };
   const [items, total] = await Promise.all([
     prisma.payoutRequest.findMany({
       where,
       include: {
+        historicalReview: { select: { reason: true } },
+        nonPayment: { select: { verifiedAt: true } },
         seller: { select: { id: true, name: true, mobile: true } },
       },
       skip: (page - 1) * pageSize,
@@ -264,11 +273,23 @@ async function listAll({
   };
 }
 
-/**
- * Fails closed unless the payout's Ledger reservation is valid and still open,
- * and PAYOUT_CLEARING holds enough to close it. A payout that fails this stays
- * as it is for manual review: nothing is credited, posted or reconstructed.
- */
+function publicRow(row) {
+  const { bankEvidence, dispatchById, investigationReason, investigationById, ...visible } = row;
+  return visible;
+}
+
+async function checkCache(tx, account) {
+  const groups = await tx.ledgerEntry.groupBy({
+    by: ['direction', 'currency'], where: { accountId: account.id }, _sum: { amount: true },
+  });
+  let net = new Prisma.Decimal(0);
+  for (const g of groups) {
+    if (g.currency !== LEDGER_CURRENCY) throw ApiError.conflict('Ledger currency mismatch');
+    net = g.direction === 'CREDIT' ? net.plus(g._sum.amount) : net.minus(g._sum.amount);
+  }
+  if (account.status !== 'ACTIVE' || !net.eq(account.balance)) throw ApiError.conflict('Ledger review required');
+}
+
 async function assertValidReservation(tx, payoutRequest) {
   let problem = await findReservationProblem(tx, payoutRequest);
   if (!problem) {
@@ -277,7 +298,19 @@ async function assertValidReservation(tx, payoutRequest) {
         ownerType_ownerId_currency: { ownerType: 'PAYOUT_CLEARING', ownerId: PLATFORM_LEDGER_OWNER_ID, currency: LEDGER_CURRENCY },
       },
     });
-    if (!clearing || new Prisma.Decimal(clearing.balance).lessThan(payoutRequest.amount)) problem = 'CLEARING_BALANCE_TOO_LOW';
+    if (!clearing || clearing.balance.lt(payoutRequest.amount)) problem = 'CLEARING_BALANCE_TOO_LOW';
+    else {
+      await checkCache(tx, clearing);
+      // The current payout may already have been conditionally closed by
+      // this transaction. Include it once until its closing legs are posted.
+      const open = await tx.payoutRequest.aggregate({
+        where: { OR: [{ status: { in: ['REQUESTED', 'APPROVED'] } }, { id: payoutRequest.id }] },
+        _sum: { amount: true },
+      });
+      if (!clearing.balance.eq(open._sum.amount || 0)) throw ApiError.conflict('Payout clearing requires reconciliation');
+      const { account } = await wallets.readWallet(tx, payoutRequest.sellerId, 'SELLER');
+      await checkCache(tx, account);
+    }
   }
   if (problem) {
     logger.warn(`Payout ${payoutRequest.id}: reservation not usable (${problem}); left ${payoutRequest.status} for manual review`);
@@ -285,42 +318,17 @@ async function assertValidReservation(tx, payoutRequest) {
   }
 }
 
-/**
- * Credits `amount` back to a seller's wallet, releasing a reservation made by
- * createPayout. Used only by rejectPayout, BEFORE any approval, so no bank
- * transfer has been authorized. Must be called from INSIDE the caller's
- * transaction (`tx`) so the wallet credit and the status transition commit or
- * roll back together.
- */
 async function releaseReservation(tx, payoutRequest, actorId) {
   await assertValidReservation(tx, payoutRequest);
-
-  await postPayoutRelease(tx, {
-    eventId: payoutRequest.id,
-    actorId,
-    sellerId: payoutRequest.sellerId,
-    amount: payoutRequest.amount,
+  const post = await postPayoutRelease(tx, {
+    eventId: payoutRequest.id, actorId, sellerId: payoutRequest.sellerId, amount: payoutRequest.amount,
   });
-
+  if (post.idempotentReplay) throw ApiError.conflict('Reservation already released');
 }
 
-/**
- * REQUESTED -> APPROVED. No wallet movement — the amount was already
- * reserved (debited) at REQUESTED time and, once approved, stays reserved
- * until PROCESSED (money genuinely leaves). See markFailed.
- *
- * Atomic claim (updateMany REQUESTED -> APPROVED): a second concurrent/
- * retried call for the same id sees claim.count === 0. Phase 5 Fix #3:
- * that miss is then resolved by
- * assertIdempotentOrThrowInvalidTransition — a duplicate retry on an
- * already-APPROVED row is a safe idempotent no-op (no double-fire of
- * approvedAt/approvedById), but any other current status (REJECTED/
- * PROCESSED/FAILED) is an invalid transition and raises an explicit error
- * instead of the old silent 200 no-op.
- */
 async function approvePayout(id, actor) {
   const claimed = await runSerializable(async (tx) => {
-    // Approval authorizes the bank transfer: the reservation must be valid, and
+    // Approval allows one later dispatch claim: the reservation must be valid, and
     // the seller's Ledger funds left after it must still cover every
     // OUTSTANDING liability (createPayout's cap, re-checked because a refund may
     // have added one since). Wallet.balance is not proof. Otherwise the payout
@@ -328,6 +336,8 @@ async function approvePayout(id, actor) {
     const pending = await tx.payoutRequest.findUnique({ where: { id } });
     if (pending?.status === 'REQUESTED') {
       await wallets.requireEligibleSeller(tx, pending.sellerId);
+      if (pending.investigationAt || pending.bankReference || pending.dispatchAt
+        || await tx.payoutNonPayment.findUnique({ where: { payoutId: id } })) throw ApiError.conflict('Bank review required');
       await assertValidReservation(tx, pending);
       const { available: remaining, blocked } = await sellerFunds(tx, pending.sellerId);
       if (blocked || remaining.lessThan(0)) {
@@ -339,7 +349,7 @@ async function approvePayout(id, actor) {
     }
     const change = await tx.payoutRequest.updateMany({
       where: { id, status: 'REQUESTED' },
-      data: { status: 'APPROVED', approvedById: actor.id, approvedAt: new Date() },
+      data: { status: 'APPROVED', dispatchReady: true, approvedById: actor.id, approvedAt: new Date() },
     });
     if (change.count) await logAdminActivity(actor.id, `تأیید درخواست برداشت ${id}`, { id }, tx);
     return change;
@@ -374,8 +384,11 @@ async function approvePayout(id, actor) {
  */
 async function rejectPayout(id, reason, actor) {
   const result = await runSerializable(async (tx) => {
+    if (await tx.historicalPayoutReview.findUnique({ where: { payoutId: id } })) {
+      throw ApiError.conflict('Historical payout requires separate review');
+    }
     const claimed = await tx.payoutRequest.updateMany({
-      where: { id, status: 'REQUESTED' },
+      where: { id, status: 'REQUESTED', investigationAt: null, bankReference: null, dispatchAt: null, approvedAt: null },
       data: {
         status: 'REJECTED', failureReason: reason || null,
       },
@@ -385,103 +398,143 @@ async function rejectPayout(id, reason, actor) {
     if (!payoutRequest) throw ApiError.notFound('درخواست برداشت یافت نشد');
     if (claimed.count === 0) {
       assertIdempotentOrThrowInvalidTransition(payoutRequest, 'REJECTED');
-      return payoutRequest; // Idempotent replay — already REJECTED, no second credit.
+      if (payoutRequest.failureReason !== (reason || null)) throw ApiError.conflict('Rejection mismatch');
+      return { row: payoutRequest, replay: true };
     }
 
     await logAdminActivity(actor.id, `رد درخواست برداشت ${id}`, { id }, tx);
     await releaseReservation(tx, payoutRequest, actor.id);
-    return payoutRequest;
+    return { row: payoutRequest };
   });
-
+  if (result.replay) return result.row;
   await pushNotification({
-    icon: 'i-wallet', text: 'درخواست برداشت وجه شما رد شد و مبلغ به کیف پول شما بازگشت', scope: 'USER', targetUserId: result.sellerId,
+    icon: 'i-wallet', text: 'درخواست برداشت وجه شما رد شد و مبلغ به کیف پول شما بازگشت', scope: 'USER', targetUserId: result.row.sellerId,
   });
-  return result;
+  return result.row;
 }
 
-/**
- * APPROVED -> PROCESSED. No wallet movement — this is the terminal
- * success state confirming the off-platform bank transfer actually
- * happened; the money already left the seller's wallet at REQUESTED time.
- * Same atomic-claim convention as approvePayout; a claim miss is resolved
- * via assertIdempotentOrThrowInvalidTransition (Phase 5 Fix #3).
- */
-async function markProcessed(id, actor, reference) {
-  const bankReference = typeof reference === 'string' && reference.trim();
-  if (!bankReference || bankReference.length > 200) throw ApiError.badRequest('شماره پیگیری بانکی الزامی است');
-  const payoutRequest = await runSerializable(async (tx) => {
-    // Checked before the claim, which would otherwise be part of what is judged.
-    // No overdraft check here: this records a transfer that already happened,
-    // and gives the seller nothing.
-    const approved = await tx.payoutRequest.findUnique({ where: { id } });
-    if (approved?.status === 'APPROVED') await assertValidReservation(tx, approved);
-
-    const claimed = await tx.payoutRequest.updateMany({
-      where: { id, status: 'APPROVED' },
-      data: { status: 'PROCESSED', bankReference, processedById: actor.id, processedAt: new Date() },
-    });
-
+// A claim is single-use, even if the response is lost. No bank call occurs
+// here or inside any serializable retry. Older approvals are never armed.
+async function claimDispatch(id, actor) {
+  return runSerializable(async (tx) => {
     const row = await tx.payoutRequest.findUnique({ where: { id } });
-    if (!row) throw ApiError.notFound('درخواست برداشت یافت نشد');
-    if (claimed.count === 0) {
-      assertIdempotentOrThrowInvalidTransition(row, 'PROCESSED');
-      if (row.bankReference !== bankReference) throw ApiError.conflict('Bank reference mismatch');
-      return row; // Idempotent replay — already PROCESSED, no second side effect, no second Journal.
+    if (!row) throw ApiError.notFound();
+    if (row.status !== 'APPROVED' || !row.dispatchReady || row.investigationAt || row.dispatchAt
+      || row.bankReference || await tx.payoutNonPayment.findUnique({ where: { payoutId: id } })) {
+      throw ApiError.conflict('Do not send again. Check bank records.');
     }
-
-    // Ledger — PAYOUT_PROCESSED: only posted when this call actually won
-    // the APPROVED -> PROCESSED claim above, in the SAME transaction.
-    // eventId = the SAME PayoutRequest.id used at reserve/release time.
-    await logAdminActivity(actor.id, `ثبت واریز درخواست برداشت ${id}`, { id }, tx);
-    await postPayoutProcessed(tx, {
-      eventId: row.id,
-      actorId: actor.id,
-      sellerId: row.sellerId,
-      amount: row.amount,
+    await wallets.requireEligibleSeller(tx, row.sellerId);
+    await assertValidReservation(tx, row);
+    const prior = await tx.payoutRequest.findFirst({
+      where: { sellerId: row.sellerId, status: 'APPROVED', dispatchReady: false }, select: { id: true },
     });
-
-    return row;
+    if (prior) throw ApiError.conflict('Resolve the earlier bank outcome first');
+    const funds = await sellerFunds(tx, row.sellerId);
+    if (funds.blocked || funds.available.lt(await getOutstandingLiabilityTotal(tx, row.sellerId))) {
+      throw ApiError.conflict('Seller funds restricted');
+    }
+    const change = await tx.payoutRequest.updateMany({
+      where: { id, status: 'APPROVED', dispatchReady: true, dispatchAt: null, investigationAt: null },
+      data: { dispatchReady: false, dispatchById: actor.id, dispatchAt: new Date() },
+    });
+    if (change.count !== 1) throw ApiError.conflict('Check bank records before taking further action');
+    await logAdminActivity(actor.id, 'ثبت مسئول واریز بانکی', { id }, tx);
+    return tx.payoutRequest.findUnique({ where: { id } });
   });
-
-  await pushNotification({
-    icon: 'i-wallet', text: 'مبلغ درخواست برداشت شما با موفقیت واریز شد', scope: 'USER', targetUserId: payoutRequest.sellerId,
-  });
-  return payoutRequest;
 }
 
-/**
- * APPROVED -> FAILED is closed: it never writes anything.
- *
- * An APPROVED payout may or may not have been transferred: an admin transfers
- * off-platform after approval, and no stored field records an attempt, a bank
- * reference or a bank result. Releasing the reservation could pay the seller
- * twice, so the payout stays APPROVED, with its reservation, for manual review.
- * If the transfer did happen, markProcessed records it.
- *
- * A retry on an already-FAILED row stays an idempotent no-op; every other
- * status is an invalid transition. A missing reason on an APPROVED row is still
- * a 400.
- */
+// A failure report is uncertainty, never authority to release clearing.
 async function markFailed(id, failureReason, actor) {
-  const payoutRequest = await prisma.payoutRequest.findUnique({ where: { id } });
-  if (!payoutRequest) throw ApiError.notFound('درخواست برداشت یافت نشد');
-  if (payoutRequest.status === 'APPROVED') {
-    if (typeof failureReason !== 'string' || !failureReason.trim()) throw ApiError.badRequest('دلیل شکست الزامی است');
-    // Persist the uncertainty without releasing the reservation or claiming failure.
-    await runSerializable(async (tx) => {
-      const marked = await tx.payoutRequest.updateMany({
-        where: { id, status: 'APPROVED', investigationAt: null },
-        data: { investigationReason: failureReason.trim(), investigationAt: new Date(), investigationById: actor.id },
-      });
-      if (marked.count) await logAdminActivity(actor.id, `بررسی واریز ${id}`, { id }, tx);
+  return runSerializable(async (tx) => {
+    const row = await tx.payoutRequest.findUnique({ where: { id } });
+    if (!row) throw ApiError.notFound();
+    if (row.status !== 'APPROVED') {
+      assertIdempotentOrThrowInvalidTransition(row, 'FAILED');
+      if (row.failureReason !== failureReason) throw ApiError.conflict('Failure reason mismatch');
+      return row;
+    }
+    if (row.investigationAt) {
+      if (row.investigationReason !== failureReason) throw ApiError.conflict('Investigation already open');
+      return row;
+    }
+    const marked = await tx.payoutRequest.updateMany({
+      where: { id, status: 'APPROVED', investigationAt: null },
+      data: { dispatchReady: false, investigationReason: failureReason, investigationAt: new Date(), investigationById: actor.id },
     });
-    logger.warn(`Payout ${id}: mark-failed by ${actor.id} refused; bank transfer status cannot be established`);
-    throw ApiError.conflict('وضعیت واریز بانکی این درخواست قابل احراز نیست؛ مبلغ آزاد نمی‌شود و نیاز به بررسی دستی دارد');
+    if (marked.count !== 1) throw ApiError.conflict();
+    await logAdminActivity(actor.id, 'بررسی واریز بانکی بدون آزادسازی وجه', { id }, tx);
+    return tx.payoutRequest.findUnique({ where: { id } });
+  });
+}
+
+// Record a completed off-platform transfer, or consume independently
+// established final non-payment. Resolution never initiates a transfer.
+async function resolveOutcome(id, actor, confirmation) {
+  const paid = confirmation !== null;
+  if (paid && (!confirmation?.bankReference || !confirmation?.evidence)) {
+    throw ApiError.badRequest('Bank reference and evidence required');
   }
-  assertIdempotentOrThrowInvalidTransition(payoutRequest, 'FAILED');
-  return payoutRequest;
+  const status = paid ? 'PROCESSED' : 'FAILED';
+  let result;
+  try {
+    result = await runSerializable(async (tx) => {
+      const row = await tx.payoutRequest.findUnique({ where: { id } });
+      if (!row) throw ApiError.notFound();
+      if (row.status !== 'APPROVED') {
+        assertIdempotentOrThrowInvalidTransition(row, status);
+        if (paid && (row.bankReference !== confirmation.bankReference || row.bankEvidence !== confirmation.evidence
+          || row.bankIban !== confirmation.bankIban || !row.amount.eq(confirmation.amount))) {
+          throw ApiError.conflict('Bank confirmation mismatch');
+        }
+        return { row, replay: true };
+      }
+      if (row.dispatchReady || row.bankReference || !row.approvedAt) throw ApiError.conflict('Bank review required');
+      if (await tx.historicalPayoutReview.findUnique({ where: { payoutId: id } })) {
+        throw ApiError.conflict('Historical payout requires separate review');
+      }
+      const proof = await tx.payoutNonPayment.findUnique({ where: { payoutId: id } });
+      if (paid) {
+        if (confirmation.bankIban !== row.bankIban || !row.amount.eq(confirmation.amount)) {
+          throw ApiError.conflict('Bank amount or destination mismatch');
+        }
+        if (proof || await tx.payoutNonPayment.findFirst({ where: { OR: [
+          { bankReference: confirmation.bankReference }, { evidence: confirmation.evidence },
+        ] } })) throw ApiError.conflict('Conflicting bank evidence');
+        await assertValidReservation(tx, row);
+      } else if (!row.investigationAt || !proof || proof.currency !== LEDGER_CURRENCY
+        || !proof.amount.eq(row.amount) || proof.bankIban !== row.bankIban
+        || proof.verifiedAt < (row.dispatchAt || row.approvedAt) || proof.verifiedAt > new Date()) {
+        throw ApiError.conflict('Final non-payment evidence required. Reservation retained.');
+      }
+      const { bankReference, evidence } = paid ? confirmation : proof;
+      const change = await tx.payoutRequest.updateMany({
+        where: { id, status: 'APPROVED', dispatchReady: false, bankReference: null },
+        data: { status, bankReference, bankEvidence: evidence, processedById: actor.id, processedAt: new Date(),
+          ...(!paid ? { failureReason: row.investigationReason } : {}) },
+      });
+      if (change.count !== 1) throw ApiError.conflict('Bank outcome changed');
+      if (paid) {
+        const post = await postPayoutProcessed(tx, { eventId: id, actorId: actor.id, sellerId: row.sellerId, amount: row.amount });
+        if (post.idempotentReplay) throw ApiError.conflict('Unexpected prior settlement');
+      } else {
+        await releaseReservation(tx, row, actor.id);
+      }
+      await logAdminActivity(actor.id, 'ثبت نتیجه قطعی واریز بانکی', { id, status }, tx);
+      return { row: await tx.payoutRequest.findUnique({ where: { id } }) };
+    });
+  } catch (err) {
+    if (err.code === 'P2002') throw ApiError.conflict('Bank reference or evidence already used');
+    throw err;
+  }
+  if (!result.replay) await pushNotification({
+    icon: 'i-wallet', scope: 'USER', targetUserId: result.row.sellerId,
+    text: paid ? 'مبلغ درخواست برداشت شما با موفقیت واریز شد' : 'عدم پرداخت تأیید شد و وجه رزرو شده به کیف پول فروشنده بازگشت',
+  });
+  return result.row;
 }
 
 module.exports = {
-  createPayout, listMine, listAll, approvePayout, rejectPayout, markProcessed, markFailed,
+  createPayout, listMine, listAll, approvePayout, rejectPayout, claimDispatch, markFailed,
+  markProcessed: (id, actor, confirmation) => resolveOutcome(id, actor, confirmation),
+  resolveUnpaid: (id, actor) => resolveOutcome(id, actor, null),
 };

@@ -42,7 +42,7 @@ async function reconcile(tx) {
   const stores = byId(await tx.store.findMany({ select: { id: true, sellerId: true } }));
   const liabilities = byId(await tx.sellerPayoutLiability.findMany());
   const topUps = byId(await tx.walletTopUp.findMany());
-  const payouts = byId(await tx.payoutRequest.findMany());
+  const payouts = byId(await tx.payoutRequest.findMany({ include: { nonPayment: true } }));
 
   const historicalPayouts = await tx.historicalPayoutReview.findMany();
   const findings = [];
@@ -143,7 +143,10 @@ async function reconcile(tx) {
     const correction = journal('BALANCE_CORRECTION', s.id);
     const event = correction ? 'BALANCE_CORRECTION' : 'SETTLEMENT';
     expectLeg(s.settledAt, event, s.id, SELLER, sellerId, D(s.sellerEarning));
-    if (correction) {
+    if (!D(s.grossAmount).eq(D(s.commissionAmount).plus(s.sellerEarning))) {
+      report(findings, 'SETTLEMENT_SPLIT_MISMATCH', { settlementId: s.id });
+    }
+    if (journal(event, s.id)) {
       expectLeg(s.settledAt, event, s.id, 'PLATFORM_CASH', 'PLATFORM', D(s.grossAmount).negated());
       expectLeg(s.settledAt, event, s.id, 'PLATFORM_REVENUE', 'PLATFORM', D(s.commissionAmount));
     }
@@ -207,17 +210,55 @@ async function reconcile(tx) {
     }
   });
 
+  const payoutSummary = {};
+  const references = new Set();
   payouts.forEach((p) => {
+    const details = { payoutId: p.id };
     const amount = D(p.amount);
-    if (['REQUESTED', 'APPROVED'].includes(p.status) && !journal('PAYOUT_RESERVE', p.id)?.postingTransaction) {
-      report(manualReview, 'LEGACY_RESERVATION', { payoutId: p.id });
+    const group = p.status === 'APPROVED' && !p.dispatchReady ? 'AWAITING_BANK_OUTCOME' : p.status;
+    if (!payoutSummary[group]) payoutSummary[group] = { count: 0, amountTMN: D(0) };
+    payoutSummary[group].count += 1;
+    payoutSummary[group].amountTMN = payoutSummary[group].amountTMN.plus(amount);
+    if (group === 'AWAITING_BANK_OUTCOME') {
+      report(manualReview, 'UNKNOWN_BANK_OUTCOME', { ...details, since: p.investigationAt || p.dispatchAt || p.approvedAt });
     }
-    if (p.status === 'APPROVED' && p.investigationAt) report(manualReview, 'UNKNOWN_BANK_OUTCOME', { payoutId: p.id });
-    expectLeg(p.createdAt, 'PAYOUT_RESERVE', p.id, SELLER, p.sellerId, amount.negated());
-    // Without a reservation there is correctly no release to expect.
-    if (['REJECTED', 'FAILED'].includes(p.status) && journal('PAYOUT_RESERVE', p.id)) expectLeg(p.updatedAt, 'PAYOUT_RELEASE', p.id, SELLER, p.sellerId, amount);
-    if (p.status === 'PROCESSED') expectLeg(p.updatedAt, 'PAYOUT_PROCESSED', p.id, 'PAYOUT_CLEARING', null, amount.negated());
+    if (p.bankReference) {
+      const ref = p.bankReference.trim();
+      if (!ref || references.has(ref)) report(findings, 'INVALID_OR_DUPLICATE_BANK_REFERENCE', details);
+      references.add(ref);
+    }
+    if (p.status === 'PROCESSED' && (!p.bankReference || !p.bankEvidence || !p.processedAt || !p.processedById)) {
+      report(manualReview, 'INCOMPLETE_BANK_EVIDENCE', details);
+    }
+    if (p.status === 'FAILED' && !p.nonPayment) report(manualReview, 'UNVERIFIED_PAYOUT_FAILURE', details);
+    if (p.nonPayment && (p.status === 'PROCESSED' || !p.nonPayment.amount.eq(amount)
+      || p.nonPayment.bankIban !== p.bankIban || p.nonPayment.currency !== 'TMN'
+      || (p.status === 'FAILED' && (p.bankReference !== p.nonPayment.bankReference || p.bankEvidence !== p.nonPayment.evidence)))) {
+      report(findings, 'PAYOUT_EVIDENCE_CONFLICT', details);
+    }
+    const reserve = journal('PAYOUT_RESERVE', p.id);
+    if (['REQUESTED', 'APPROVED'].includes(p.status) && !reserve?.postingTransaction) {
+      report(manualReview, 'LEGACY_RESERVATION', details);
+    }
+    function pair(type, debit, debitId, credit, creditId) {
+      const entry = journal(type, p.id);
+      if (!entry) {
+        report(reserve?.postingTransaction ? findings : manualReview, 'MISSING_PAYOUT_JOURNAL', { ...details, eventType: type });
+        return;
+      }
+      if (entry.currency !== 'TMN' || entry.entries.length !== 2
+        || !legs(entry, debit, debitId).eq(amount.negated()) || !legs(entry, credit, creditId).eq(amount)) {
+        report(findings, 'PAYOUT_LEG_MISMATCH', { ...details, eventType: type });
+      }
+    }
+    pair('PAYOUT_RESERVE', SELLER, p.sellerId, 'PAYOUT_CLEARING', 'PLATFORM');
+    if (['REJECTED', 'FAILED'].includes(p.status)) pair('PAYOUT_RELEASE', 'PAYOUT_CLEARING', 'PLATFORM', SELLER, p.sellerId);
+    if (p.status === 'PROCESSED') pair('PAYOUT_PROCESSED', 'PAYOUT_CLEARING', 'PLATFORM', 'PLATFORM_CASH', 'PLATFORM');
+    if (journal('PAYOUT_RELEASE', p.id) && journal('PAYOUT_PROCESSED', p.id)) {
+      report(findings, 'MULTIPLE_PAYOUT_CLOSURES', details);
+    }
   });
+  report(info, 'PAYOUT_TOTALS', { groups: payoutSummary });
 
   // Compare all recoveries with original principal less current debt.
   const recoveredLedger = new Map();
@@ -373,7 +414,7 @@ async function reconcile(tx) {
 
   const reserved = [...payouts.values()].filter((p) => ['REQUESTED', 'APPROVED'].includes(p.status))
     .reduce((sum, p) => sum.plus(p.amount), D(0));
-  const clearing = accounts.filter((a) => a.ownerType === 'PAYOUT_CLEARING' && a.currency === 'TMN')
+  const clearing = accounts.filter((a) => a.ownerType === 'PAYOUT_CLEARING' && a.ownerId === 'PLATFORM' && a.currency === 'TMN')
     .reduce((sum, a) => sum.plus(a.balance), D(0));
   if (!reserved.eq(clearing)) report(findings, 'PAYOUT_CLEARING_DRIFT', { reserved, clearing });
 

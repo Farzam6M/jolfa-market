@@ -14,7 +14,7 @@ const cardNumberSchema = z.string().regex(/^\d{16}$/, 'شماره کارت با�
 
 const createPayoutSchema = z.object({
   amount: amountSchema,
-  bankAccountHolder: z.string().min(2, 'نام صاحب حساب الزامی است').max(80),
+  bankAccountHolder: z.string().trim().min(2, 'نام صاحب حساب الزامی است').max(80),
   bankIban: ibanSchema,
   bankCardNumber: cardNumberSchema.optional(),
   bankName: z.string().min(2).max(60).optional(),
@@ -26,17 +26,12 @@ const rejectPayoutSchema = z.object({
   reason: z.string().max(500).optional(),
 });
 
-// RC-A: failureReason is optional at the route/validation level so that
-// idempotent-retry (row already FAILED) and invalid-transition (row in
-// REJECTED/PROCESSED/...) requests with an empty body can reach the
-// service and be resolved by the state machine there, instead of being
-// stopped by a 400 before the service ever sees them. The "failureReason
-// is required for a genuine APPROVED -> FAILED transition" rule is
-// enforced INSIDE payouts.service.js#markFailed, where the actual current
-// state is known — see the comment there.
-const markFailedPayoutSchema = z.object({
-  failureReason: z.string().min(1, 'دلیل شکست الزامی است').max(500).optional(),
-});
+const reference = z.string().trim().min(1).max(200).regex(/^[^\x00-\x1f\x7f]+$/);
+const markProcessedSchema = z.object({
+  bankReference: reference, evidence: reference, bankIban: ibanSchema,
+  amount: z.string().regex(/^[1-9][0-9]{0,11}$/), currency: z.literal('TMN'),
+}).strict();
+const markFailedPayoutSchema = z.object({ failureReason: z.string().trim().min(1).max(500) }).strict();
 
 const idParamSchema = z.object({
   id: z.string().uuid('شناسه درخواست برداشت نامعتبر است'),
@@ -52,13 +47,15 @@ const listQuerySchema = z.object({
 
 // Admin listing additionally supports filtering by seller.
 const adminListQuerySchema = listQuerySchema.extend({
+  bankReference: reference.optional(),
+  investigation: z.literal('open').optional(),
   sellerId: z.string().uuid().optional(),
 });
 
 module.exports = {
   createPayoutSchema,
   rejectPayoutSchema,
-  markFailedPayoutSchema,
+  markFailedPayoutSchema, markProcessedSchema,
   idParamSchema,
   listQuerySchema,
   adminListQuerySchema,

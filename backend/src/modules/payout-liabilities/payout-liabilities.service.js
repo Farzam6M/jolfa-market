@@ -140,7 +140,7 @@ async function recoverSellerLiabilities(tx, sellerId, earningAmount, orderItemSe
     // loop already fetched above (findMany at the top of this function),
     // not re-queried.
     // eslint-disable-next-line no-await-in-loop
-    await postLiabilityRecovery(tx, {
+    const posting = await postLiabilityRecovery(tx, {
       eventId: `${orderItemSettlementId}:${liability.id}`,
       actorId: null,
       sellerId,
@@ -148,6 +148,7 @@ async function recoverSellerLiabilities(tx, sellerId, earningAmount, orderItemSe
       receivableBacked: liability.ledgerReceivableEntryId != null,
     });
 
+    if (posting.idempotentReplay) throw ApiError.conflict('Unexpected prior liability recovery');
     remaining = remaining.minus(recoverable);
     totalRecovered = totalRecovered.plus(recoverable);
   }

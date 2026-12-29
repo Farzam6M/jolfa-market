@@ -8768,9 +8768,10 @@ async function submitSellerPayout() {
 
 function sellerPayoutRowHtml(p) {
   const status = p.status || '';
-  const label = PAYOUT_STATUS_LABELS_FA[status] || status;
+  const label = status === 'APPROVED' && !p.dispatchReady
+    ? 'در انتظار نتیجه بانک — وجه رزرو است' : PAYOUT_STATUS_LABELS_FA[status] || status;
   const cls = PAYOUT_STATUS_CLASS[status] || 'st-return';
-  const note = p.failureReason ? escapeHtml(p.failureReason) : '—';
+  const note = escapeHtml([p.bankReference, p.failureReason].filter(Boolean).join(' — ') || '—');
   return `<tr>
     <td style="font-weight:700;">${fmtPriceFa(p.amount)} تومان</td>
     <td><div class="order-status ${cls}">${escapeHtml(label)}</div></td>
@@ -8878,23 +8879,29 @@ function apPayoutsErrorMessage(err) {
 }
 
 /* عملیات مجاز دقیقاً طبق state machine بک‌اند: REQUESTED -> تایید/رد،
-   APPROVED -> ثبت واریز موفق/ثبت شکست واریز، و برای PROCESSED/REJECTED/
+   APPROVED -> ثبت واریز موفق/ثبت ابهام واریز، و برای PROCESSED/REJECTED/
    FAILED هیچ اکشنی نمایش داده نمی‌شود (فقط آیکن مشاهده جزئیات). */
 function apPayoutRowHtml(p) {
   const status = p.status || '';
-  const label = PAYOUT_STATUS_LABELS_FA[status] || status;
+  const label = status === 'APPROVED' && !p.dispatchReady
+    ? 'در انتظار نتیجه بانک — وجه رزرو است' : PAYOUT_STATUS_LABELS_FA[status] || status;
   const cls = PAYOUT_STATUS_CLASS[status] || 'st-return';
   const code = '#' + String(p.id || '').slice(0, 8).toUpperCase();
   const createdDate = p.createdAt ? new Date(p.createdAt).toLocaleDateString('fa-IR-u-nu-latn') : '—';
   const processedDate = p.processedAt ? new Date(p.processedAt).toLocaleDateString('fa-IR-u-nu-latn') : '—';
 
   let actionsHtml = `<svg class="row-action-ic" viewBox="0 0 24 24" width="16" height="16" style="stroke:var(--gray-400);" onclick="apPayoutOpenDetail('${escJsAttr(p.id)}')" title="مشاهده جزئیات"><use href="#i-eye"/></svg>`;
-  if (status === 'REQUESTED') {
+  if (p.historicalReview) {
+    actionsHtml += ' بررسی سوابق';
+  } else if (status === 'REQUESTED') {
     actionsHtml += `<svg class="row-action-ic" viewBox="0 0 24 24" width="16" height="16" style="stroke:#15803D;margin-right:10px;" onclick="apPayoutApprove('${escJsAttr(p.id)}')" title="تایید درخواست"><use href="#i-check"/></svg>`;
     actionsHtml += `<svg class="row-action-ic" viewBox="0 0 24 24" width="16" height="16" style="stroke:#B91C1C;margin-right:10px;" onclick="apPayoutOpenReject('${escJsAttr(p.id)}')" title="رد درخواست"><use href="#i-x"/></svg>`;
   } else if (status === 'APPROVED') {
-    actionsHtml += `<svg class="row-action-ic" viewBox="0 0 24 24" width="16" height="16" style="stroke:#15803D;margin-right:10px;" onclick="apPayoutMarkProcessed('${escJsAttr(p.id)}')" title="ثبت واریز موفق"><use href="#i-check"/></svg>`;
-    actionsHtml += `<svg class="row-action-ic" viewBox="0 0 24 24" width="16" height="16" style="stroke:#B91C1C;margin-right:10px;" onclick="apPayoutOpenMarkFailed('${escJsAttr(p.id)}')" title="ثبت شکست واریز"><use href="#i-x"/></svg>`;
+    const action = (fn, title) => `<button class="row-action-ic" style="width:auto" onclick="${fn}('${escJsAttr(p.id)}')">${title}</button>`;
+    if (p.dispatchReady && !p.nonPayment) actionsHtml += action('apClaimDispatch', 'پذیرش واریز');
+    else if (!p.nonPayment) actionsHtml += action('apPayoutMarkProcessed', 'ثبت واریز قطعی');
+    if (!p.investigationAt) actionsHtml += action('apPayoutOpenMarkFailed', 'گزارش ابهام');
+    else if (p.nonPayment) actionsHtml += action('apResolveUnpaid', 'ثبت عدم پرداخت قطعی');
   }
 
   return `<tr data-payout-id="${escapeHtml(p.id)}">
@@ -8995,7 +9002,8 @@ function apPayoutOpenDetail(id) {
   title.textContent = 'جزئیات درخواست برداشت وجه';
   if (!p) { body.innerHTML = '<div class="pending-note" style="margin-top:0;">درخواست یافت نشد</div>'; overlay.style.display = 'flex'; return; }
   const status = p.status || '';
-  const label = PAYOUT_STATUS_LABELS_FA[status] || status;
+  const label = status === 'APPROVED' && !p.dispatchReady
+    ? 'در انتظار نتیجه بانک — وجه رزرو است' : PAYOUT_STATUS_LABELS_FA[status] || status;
   const cls = PAYOUT_STATUS_CLASS[status] || 'st-return';
   const createdDate = p.createdAt ? new Date(p.createdAt).toLocaleDateString('fa-IR-u-nu-latn') : '—';
   const processedDate = p.processedAt ? new Date(p.processedAt).toLocaleDateString('fa-IR-u-nu-latn') : '—';
@@ -9005,6 +9013,11 @@ function apPayoutOpenDetail(id) {
       <div class="order-status ${cls}">${escapeHtml(label)}</div>
     </div>
     <div style="font-size:12px;color:var(--gray-500);margin-bottom:10px;">شناسه: ${escapeHtml(p.id || '—')}</div>
+    <div>شماره پیگیری بانک: ${escapeHtml(p.bankReference || '—')}</div>
+    <div>شناسه مستند: ${escapeHtml(p.bankEvidence || '—')}</div>
+    <div>مسئول واریز: ${escapeHtml(p.dispatchById || '—')}</div>
+    <div>بررسی: ${escapeHtml(p.investigationReason || p.historicalReview?.reason || '—')}</div>
+    ${status === 'APPROVED' && !p.dispatchReady ? '<strong>واریز را تکرار نکنید. نتیجه را از بانک پیگیری کنید.</strong>' : ''}
     <div class="form-row-2">
       <div><div style="font-size:12px;color:var(--gray-500);">فروشنده</div><div>${escapeHtml(apPayoutSellerName(p))}</div></div>
       <div><div style="font-size:12px;color:var(--gray-500);">موبایل فروشنده</div><div>${escapeHtml(apPayoutSellerMobile(p))}</div></div>
@@ -9079,17 +9092,47 @@ async function apPayoutSubmitReject() {
   }
 }
 
+async function apBankAction(id, action, question, success) {
+  if (_apPayoutsRowBusy.has(id) || !confirm(question)) return;
+  apPayoutSetRowBusy(id, true);
+  try {
+    await authApiFetch('/admin/payouts/' + encodeURIComponent(id) + '/' + action, { method: 'PATCH', body: {} });
+    alert(success);
+  } catch (err) {
+    alert(apPayoutsErrorMessage(err) + ' — واریز انجام ندهید. وضعیت را بررسی کنید.');
+  } finally {
+    apPayoutSetRowBusy(id, false);
+    await renderAdminPayoutsSection(true);
+  }
+}
+function apClaimDispatch(id) {
+  const p = apPayoutFindLocal(id);
+  if (!p?.dispatchReady) return;
+  return apBankAction(id, 'claim-dispatch', 'مسئولیت یک بار واریز ' + fmtPriceFa(p.amount) + ' تومان به ' + p.bankIban + ' را پس از بررسی نبود واریز قبلی می‌پذیرید؟',
+    'مسئولیت ثبت شد. سامانه پولی ارسال نکرد. در صورت ابهام واریز را تکرار نکنید.');
+}
+function apResolveUnpaid(id) {
+  return apBankAction(id, 'resolve-unpaid', 'با استناد به سند قطعی عدم پرداخت بانک، وجه رزرو شده آزاد شود؟',
+    'نتیجه عدم پرداخت ثبت شد.');
+}
+
 /* ---------- MARK PROCESSED (APPROVED -> PROCESSED) — «ثبت واریز موفق» ---------- */
 async function apPayoutMarkProcessed(id) {
   if (_apPayoutsRowBusy.has(id)) return;
   const p = apPayoutFindLocal(id);
   if (!p) return;
-  if (!confirm('واریز درخواست برداشت به مبلغ ' + fmtPriceFa(p.amount) + ' تومان با موفقیت ثبت شود؟')) return;
+  if (!confirm('آیا واریز قطعی ' + fmtPriceFa(p.amount) + ' تومان به شبای ' + p.bankIban + ' در سند بانک تأیید شده است؟')) return;
+  const bankReference = prompt('شماره پیگیری واریز تأییدشده بانک')?.trim();
+  if (!bankReference) return;
+  const evidence = prompt('شناسه سند بانکی پس از تطبیق مبلغ و شبا (بدون اطلاعات حساس)')?.trim();
+  if (!evidence) return;
+  const amount = prompt('مبلغ دقیق سند بانک به تومان، با ارقام لاتین و بدون جداکننده')?.trim();
+  if (!amount) return;
+  const bankIban = prompt('شماره شبای مقصد را از سند بانک وارد کنید')?.trim();
+  if (!bankIban) return;
   apPayoutSetRowBusy(id, true);
   try {
-    const bankReference = prompt('شماره پیگیری واریز تأییدشده بانک')?.trim();
-    if (!bankReference) return;
-    await authApiFetch('/admin/payouts/' + encodeURIComponent(id) + '/mark-processed', { method: 'PATCH', body: { bankReference } });
+    await authApiFetch('/admin/payouts/' + encodeURIComponent(id) + '/mark-processed', { method: 'PATCH', body: { bankReference, evidence, amount, bankIban, currency: 'TMN' } });
     toast('واریز درخواست برداشت ثبت شد');
     await renderAdminPayoutsSection(true);
   } catch (err) {
@@ -9098,7 +9141,7 @@ async function apPayoutMarkProcessed(id) {
   }
 }
 
-/* ---------- MARK FAILED (APPROVED -> FAILED) — «ثبت شکست واریز».
+/* ---------- MARK FAILED (APPROVED -> investigation) — «ثبت ابهام واریز».
    failureReason پیش از ارسال نباید خالی باشد؛ این فقط اعتبارسنجی UX است،
    بک‌اند همچنان مرجع نهایی صحت/الزامی بودن آن است (ر.ک. payouts.validation.js
    و payouts.service.js#markFailed). ---------- */
@@ -9110,10 +9153,10 @@ function apPayoutOpenMarkFailed(id) {
   const title = document.getElementById('apModalTitle');
   if (!overlay || !body || !title) return;
   apModalEditId = id;
-  title.textContent = 'ثبت شکست واریز';
+  title.textContent = 'ثبت ابهام واریز';
   body.innerHTML = `
-    <div class="form-group"><label class="form-label">دلیل شکست واریز <span class="req-star">*</span></label><textarea class="form-textarea" id="apPayoutFailureReason" placeholder="دلیل ناموفق بودن واریز را بنویسید..."></textarea></div>
-    <button class="btn-primary" style="margin-top:6px;width:100%;justify-content:center;background:#B91C1C;" id="apPayoutFailedSubmitBtn" onclick="apPayoutSubmitMarkFailed()"><svg viewBox="0 0 24 24" width="14" height="14"><use href="#i-x"/></svg> ثبت شکست واریز</button>
+    <div class="form-group"><label class="form-label">علت ابهام واریز <span class="req-star">*</span></label><textarea class="form-textarea" id="apPayoutFailureReason" placeholder="علت ابهام در نتیجه واریز را بنویسید..."></textarea></div>
+    <button class="btn-primary" style="margin-top:6px;width:100%;justify-content:center;background:#B91C1C;" id="apPayoutFailedSubmitBtn" onclick="apPayoutSubmitMarkFailed()"><svg viewBox="0 0 24 24" width="14" height="14"><use href="#i-x"/></svg> ثبت ابهام واریز</button>
   `;
   overlay.style.display = 'flex';
 }
@@ -9123,13 +9166,13 @@ async function apPayoutSubmitMarkFailed() {
   if (_apPayoutsRowBusy.has(id)) return;
   const reasonEl = document.getElementById('apPayoutFailureReason');
   const failureReason = reasonEl ? reasonEl.value.trim() : '';
-  if (!failureReason) { toast('لطفا دلیل شکست واریز را بنویسید'); if (reasonEl) reasonEl.focus(); return; }
+  if (!failureReason) { toast('لطفا علت ابهام واریز را بنویسید'); if (reasonEl) reasonEl.focus(); return; }
   const btn = document.getElementById('apPayoutFailedSubmitBtn');
   if (btn) { btn.disabled = true; btn.style.opacity = '0.6'; }
   apPayoutSetRowBusy(id, true);
   try {
     await authApiFetch('/admin/payouts/' + encodeURIComponent(id) + '/mark-failed', { method: 'PATCH', body: { failureReason } });
-    toast('شکست واریز ثبت شد');
+    toast('وضعیت برای بررسی ثبت شد؛ وجه آزاد نشد');
     apCloseModal();
     await renderAdminPayoutsSection(true);
   } catch (err) {

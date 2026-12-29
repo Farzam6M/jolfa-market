@@ -1,3 +1,5 @@
+const { runSerializable } = require('../../utils/serializable');
+const { LEDGER_CURRENCY, PLATFORM_LEDGER_OWNER_ID } = require('../ledger/ledger.constants');
 const wallets = require('../ledger/wallets');
 const { refundHold } = require('../ledger/refund-hold');
 const { Prisma } = require('@prisma/client');
@@ -439,6 +441,34 @@ async function listSettlementsForStore(userId, { page = 1, pageSize = 20 } = {})
  * S2 records the gross seller credit and separate liability recoveries
  * inside this transaction. Only the net increase is available at commit.
  */
+async function requireSettlementFunding(tx, order) {
+  // Order status or a legacy SUCCESS flag alone is insufficient to mint earnings.
+  const captures = await tx.payment.findMany({ where: { orderId: order.id, status: 'SUCCESS' }, take: 2 });
+  const [payment] = captures;
+  const subtotal = order.items.reduce((v, item) => v.plus(item.priceSnapshot.times(item.qty)), new Prisma.Decimal(0));
+  if (captures.length !== 1 || payment.method !== 'WALLET' || !payment.walletAccountId
+    || !payment.amount.eq(order.total) || !order.items.length || !subtotal.eq(order.subtotal)
+    || !subtotal.plus(order.shippingFee).eq(order.total)
+    || await tx.refundObligation.findFirst({ where: { paymentId: payment.id } })
+    || await tx.paymentRefund.findFirst({ where: { paymentId: payment.id } })) {
+    throw ApiError.conflict('Settlement requires verified order funding');
+  }
+  const { account } = await wallets.readWallet(tx, order.userId, 'CUSTOMER');
+  const capture = await tx.journal.findUnique({
+    where: { eventType_eventId: { eventType: 'PAYMENT_CONFIRMED', eventId: payment.id } },
+    include: { entries: { include: { account: true } } },
+  });
+  if (account.id !== payment.walletAccountId || capture?.currency !== LEDGER_CURRENCY
+    || capture.entries.length !== 2 || capture.entries.some((e) => !e.amount.eq(payment.amount)
+      || e.currency !== LEDGER_CURRENCY || e.account.currency !== LEDGER_CURRENCY)
+    || !capture.entries.some((e) => e.direction === 'DEBIT' && e.accountId === account.id)
+    || !capture.entries.some((e) => e.direction === 'CREDIT' && e.account.ownerType === 'PLATFORM_CASH'
+      && e.account.ownerId === PLATFORM_LEDGER_OWNER_ID)
+    || await tx.journal.findFirst({ where: { eventType: 'PAYMENT_REVERSED', eventId: payment.id } })) {
+    throw ApiError.conflict('Settlement capture mismatch');
+  }
+}
+
 async function settleDeliveredOrder(tx, order) {
   // One rule snapshot and one instant for every item of this order.
   const commissionRules = await loadActiveCommissionRules(tx);
@@ -482,7 +512,8 @@ async function settleDeliveredOrder(tx, order) {
     // independent Ledger event with its own Journal, not folded into this
     // one. eventId = OrderItemSettlement.id, same transaction.
     // eslint-disable-next-line no-await-in-loop
-    await postSettlement(tx, {
+    wallets.checkBuyer(order.userId, store);
+    const posting = await postSettlement(tx, {
       eventId: settlement.id,
       actorId: null,
       sellerId: store.sellerId,
@@ -491,6 +522,7 @@ async function settleDeliveredOrder(tx, order) {
       sellerEarning,
     });
 
+    if (posting.idempotentReplay) throw ApiError.conflict('Unexpected prior settlement');
     // The settlement credit and any recovery debits are the account history.
     const seller = await wallets.readWallet(tx, store.sellerId, 'SELLER');
     if (!seller.frozen) await recoverSellerLiabilities(tx, store.sellerId, sellerEarning, settlement.id);
@@ -557,7 +589,8 @@ async function updateStatus(orderId, status, actor) {
 
   let settled = true; // stays true (=> run the side-effects below) for every non-DELIVERED transition, exactly as before.
 
-  const updated = await prisma.$transaction(async (tx) => {
+  const transact = status === 'DELIVERED' ? runSerializable : (work) => prisma.$transaction(work);
+  const updated = await transact(async (tx) => {
     // Atomic compare-and-swap for EVERY transition: the order moves only if
     // it is still in the status that was validated above. A concurrent
     // request that changed it first wins, so a CANCELLED order can never be
@@ -566,8 +599,10 @@ async function updateStatus(orderId, status, actor) {
     if (claimed.count === 0) {
       if (status === 'DELIVERED') {
         // Duplicate delivery request: graceful no-op, no second settlement.
+        const latest = await tx.order.findUnique({ where: { id: orderId } });
+        if (latest?.status !== 'DELIVERED') throw ApiError.conflict('Order state changed');
         settled = false;
-        return tx.order.findUnique({ where: { id: orderId } });
+        return latest;
       }
       throw ApiError.conflict('وضعیت سفارش هم‌زمان توسط درخواست دیگری تغییر کرد؛ لطفاً دوباره بررسی کنید');
     }
@@ -581,7 +616,9 @@ async function updateStatus(orderId, status, actor) {
     if (status === 'DELIVERED') {
       // Same transaction as the claim: a settlement failure leaves the
       // order on SENT so the request can be retried.
-      await settleDeliveredOrder(tx, { ...order, status });
+      const current = await tx.order.findUnique({ where: { id: orderId }, include: { items: true } });
+      await requireSettlementFunding(tx, current);
+      await settleDeliveredOrder(tx, current);
     }
 
     if (status === 'CANCELLED') {
